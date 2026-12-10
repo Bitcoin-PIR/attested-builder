@@ -84,7 +84,7 @@ pub const ONION_INDEX_ALL_FILENAME: &str = "onion_index_all.bin";
 pub const ONION_MERKLE_SIB_INDEX_FILENAME: &str = "merkle_onion_sib_index.bin";
 pub const ONION_MERKLE_SIB_DATA_FILENAME: &str = "merkle_onion_sib_data.bin";
 pub const ONION_INDEX_RECORD_SIZE: usize = 20 + 4 + 2 + 1;
-pub const DEFAULT_ONION_ENTRY_SIZE: usize = 3_328;
+pub const DEFAULT_ONION_ENTRY_SIZE: usize = 7_680;
 pub const ONION_WHALE_FLAG: u8 = 0x40;
 pub const ONION_INDEX_SLOT_SIZE: usize = 8 + 4 + 2 + 1;
 pub const ONION_INDEX_CUCKOO_HASHES: usize = 2;
@@ -4386,7 +4386,25 @@ mod tests {
             );
         }
 
-        let onion_options = OnionPackOptions::default();
+        // The Onion goldens below are for 3328-byte entries, where this fixture
+        // fills three of them. One default 7680-byte entry holds all of it.
+        let entry_size = 3_328;
+        let onion_options = OnionPackOptions {
+            entry_size,
+            ..Default::default()
+        };
+        let onion_data_options = OnionDataCuckooOptions {
+            entry_size,
+            ..Default::default()
+        };
+        let onion_index_options = OnionIndexCuckooOptions {
+            entry_size,
+            ..Default::default()
+        };
+        let onion_merkle_options = OnionMerkleOptions {
+            entry_size,
+            ..Default::default()
+        };
         let onion_report1 = build_onion_pack(&flat, &out1, &onion_options).expect("build onion 1");
         let onion_report2 = build_onion_pack(&flat, &out2, &onion_options).expect("build onion 2");
         let expected_onion = OnionPackReport {
@@ -4415,13 +4433,13 @@ mod tests {
         let onion_data_report1 = build_onion_data_cuckoo(
             out1.join(ONION_PACKED_ENTRIES_FILENAME),
             &out1,
-            &OnionDataCuckooOptions::default(),
+            &onion_data_options,
         )
         .expect("build onion data cuckoo 1");
         let onion_data_report2 = build_onion_data_cuckoo(
             out2.join(ONION_PACKED_ENTRIES_FILENAME),
             &out2,
-            &OnionDataCuckooOptions::default(),
+            &onion_data_options,
         )
         .expect("build onion data cuckoo 2");
         let expected_onion_data = OnionDataCuckooBuildReport {
@@ -4456,7 +4474,7 @@ mod tests {
         let onion_data_anchor_options = OnionDataCuckooOptions {
             master_seed: 0x875a_2299_804a_46fc,
             snapshot_anchor: Some(regtest_anchor),
-            ..Default::default()
+            ..onion_data_options
         };
         let onion_data_anchor_report1 = build_onion_data_cuckoo(
             out1.join(ONION_PACKED_ENTRIES_FILENAME),
@@ -4495,18 +4513,12 @@ mod tests {
             &regtest_anchor
         );
 
-        let onion_index_report1 = build_onion_index_cuckoo(
-            out1.join(ONION_INDEX_FILENAME),
-            &out1,
-            &OnionIndexCuckooOptions::default(),
-        )
-        .expect("build onion index cuckoo 1");
-        let onion_index_report2 = build_onion_index_cuckoo(
-            out2.join(ONION_INDEX_FILENAME),
-            &out2,
-            &OnionIndexCuckooOptions::default(),
-        )
-        .expect("build onion index cuckoo 2");
+        let onion_index_report1 =
+            build_onion_index_cuckoo(out1.join(ONION_INDEX_FILENAME), &out1, &onion_index_options)
+                .expect("build onion index cuckoo 1");
+        let onion_index_report2 =
+            build_onion_index_cuckoo(out2.join(ONION_INDEX_FILENAME), &out2, &onion_index_options)
+                .expect("build onion index cuckoo 2");
         let expected_onion_index = OnionIndexCuckooBuildReport {
             index_entries: 9,
             non_whale_entries: 9,
@@ -4550,7 +4562,7 @@ mod tests {
             master_seed: 0xf5c3_6b45_6159_d686,
             tag_seed: 0x0c65_b3f4_e239_2919,
             snapshot_anchor: Some(regtest_anchor),
-            ..Default::default()
+            ..onion_index_options
         };
         let onion_index_anchor_report1 = build_onion_index_cuckoo(
             out1.join(ONION_INDEX_FILENAME),
@@ -4597,14 +4609,14 @@ mod tests {
             out1.join(ONION_INDEX_BIN_HASHES_FILENAME),
             out1.join(ONION_DATA_BIN_HASHES_FILENAME),
             &out1,
-            &OnionMerkleOptions::default(),
+            &onion_merkle_options,
         )
         .expect("build onion merkle 1");
         let onion_merkle_report2 = build_onion_merkle(
             out2.join(ONION_INDEX_BIN_HASHES_FILENAME),
             out2.join(ONION_DATA_BIN_HASHES_FILENAME),
             &out2,
-            &OnionMerkleOptions::default(),
+            &onion_merkle_options,
         )
         .expect("build onion merkle 2");
         let expected_onion_merkle = OnionMerkleBuildReport {
@@ -4646,14 +4658,14 @@ mod tests {
             onion_index_anchor1.join(ONION_INDEX_BIN_HASHES_FILENAME),
             onion_data_anchor1.join(ONION_DATA_BIN_HASHES_FILENAME),
             &onion_merkle_anchor1,
-            &OnionMerkleOptions::default(),
+            &onion_merkle_options,
         )
         .expect("build anchored onion merkle 1");
         let onion_merkle_anchor_report2 = build_onion_merkle(
             onion_index_anchor2.join(ONION_INDEX_BIN_HASHES_FILENAME),
             onion_data_anchor2.join(ONION_DATA_BIN_HASHES_FILENAME),
             &onion_merkle_anchor2,
-            &OnionMerkleOptions::default(),
+            &onion_merkle_options,
         )
         .expect("build anchored onion merkle 2");
         let expected_onion_merkle_anchor = OnionMerkleBuildReport {
@@ -4671,7 +4683,7 @@ mod tests {
             &onion_merkle_root_only,
             &OnionMerkleOptions {
                 root_only: true,
-                ..Default::default()
+                ..onion_merkle_options
             },
         )
         .expect("build anchored onion merkle root-only");

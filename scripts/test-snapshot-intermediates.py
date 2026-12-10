@@ -13,10 +13,16 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 BUILDER = Path(os.environ.get("BIN", REPO / "target/release/pir-attested-builder")).resolve()
-FFI = Path(os.environ.get("ONIONFFI_BIN", REPO / "target/release/onionffi")).resolve()
 FIXTURE = REPO / "fixtures/txoutset_regtest_111.dat"
 MUHASH = "5b93564046e31a3798231c767eb24e45dd818b77ae022cbe8861e2af9d4a8c09"
-PRUNED = {"utxo_set.bin", "onion_index.bin", "merkle_onion_sib_rows_index.bin", "merkle_onion_sib_rows_data.bin"}
+PRUNED = {"utxo_set.bin", "onion_index.bin"}
+SIBLING_ROWS = ("merkle_onion_sib_rows_index.bin", "merkle_onion_sib_rows_data.bin")
+# The raw Onion tables a full build serves, and the NTT-form tables the
+# serving host derives from them: the latter must never appear here.
+RAW_ONION = ("onion_packed_entries.bin", "onion_index_bins.bin", "onion_chunk_cuckoo.bin",
+             "onion_index_meta.bin", "merkle_onion_tree_tops.bin", *SIBLING_ROWS)
+NTT_FORM = ("onion_shared_ntt.bin", "onion_index_all.bin",
+            "merkle_onion_sib_index.bin", "merkle_onion_sib_data.bin")
 
 
 def digest(path):
@@ -35,7 +41,6 @@ from pathlib import Path
 out = Path(os.environ["OUT_DIR"])
 command = sys.argv[1]
 prune = os.environ["PRUNE_INTERMEDIATES"] == "1"
-ffi = os.environ["RUN_ONION_FFI"] == "1"
 if command == "build-onion-data-cuckoo":
     assert (out / "utxo_set.bin").exists() != prune
 if command in ("build-root-bundle-payload", "build-root-bundle-payload-v2"):
@@ -44,8 +49,8 @@ if command in ("build-root-bundle-payload", "build-root-bundle-payload-v2"):
     assert (out / "merkle_onion_sib_rows_data.bin").exists()
 if command in ("write-build-evidence", "write-build-evidence-v2"):
     assert (out / "onion_index.bin").exists() != prune
-    assert (out / "merkle_onion_sib_rows_index.bin").exists() != (prune and ffi)
-    assert (out / "merkle_onion_sib_rows_data.bin").exists() != (prune and ffi)
+    assert (out / "merkle_onion_sib_rows_index.bin").exists()
+    assert (out / "merkle_onion_sib_rows_data.bin").exists()
     assert (out / "onion_packed_entries.bin").exists()
     assert (out / "onion_index_bins.bin").exists()
 if command == os.environ.get("FAIL_COMMAND"):
@@ -64,7 +69,7 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
         else:
             self.assertNotEqual(result.returncode, 0)
 
-    def build(self, label, prune, fail="", ffi=True):
+    def build(self, label, prune, fail="", extra_env=None):
         out = self.work / label
         env = os.environ.copy()
         for key in ("BUILDER_KEY", "TRUSTED_PUBKEYS", "REFERENCE_DATABASE_MANIFEST", "REFERENCE_ALL_ARTIFACTS_MANIFEST"):
@@ -73,15 +78,18 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
             "SNAPSHOT": str(FIXTURE), "EXPECTED_MUHASH": MUHASH,
             "NETWORK_MAGIC": "fabfb5da", "ANCHOR_HEIGHT": "111", "CORE_VERSION": "fixture",
             "OUT_DIR": str(out), "SERVER_DB_DIR": str(out / "server-db"),
-            "SKIP_CARGO_BUILD": "1", "BIN": str(self.wrapper), "ONIONFFI_BIN": str(FFI),
-            "RUN_ONION_FFI": str(int(ffi)), "PRUNE_INTERMEDIATES": str(int(prune)),
-            "WRITE_RECEIPT": "0", "WRITE_BUILD_EVIDENCE": "1", "BUILD_EVIDENCE_VERSION": "2" if ffi else "1",
-            "ROOTS_ONLY": "0", "STAGE_SERVER_DB": "1", "ONION_ENTRY_SIZE": "3328",
-            "PARTITIONS": "4", "PUSH_BATCH_ENTRIES": "256", "ISSUED_AT": "0",
+            "SKIP_CARGO_BUILD": "1", "BIN": str(self.wrapper),
+            "PRUNE_INTERMEDIATES": str(int(prune)),
+            "WRITE_RECEIPT": "0", "WRITE_BUILD_EVIDENCE": "1", "BUILD_EVIDENCE_VERSION": "2",
+            "ROOTS_ONLY": "0", "STAGE_SERVER_DB": "1", "ONION_ENTRY_SIZE": "7680",
+            "PARTITIONS": "4", "ISSUED_AT": "0",
             "TEE_PLATFORM": "none", "TEE_IMAGE_MEASUREMENT": "none", "EMIT_SEV_SNP_QUOTE": "0",
             "BUILDER_GIT_COMMIT": "local-lifecycle-test", "FAIL_COMMAND": fail,
         })
-        self.run_command(["bash", REPO / "scripts/build-snapshot-database.sh"], label, env, success=not fail)
+        env.pop("RUN_ONION_FFI", None)
+        env.update(extra_env or {})
+        self.run_command(["bash", REPO / "scripts/build-snapshot-database.sh"], label, env,
+                         success=not (fail or extra_env))
         return out
 
     def test_full_v2_pruning_preserves_payload_serving_files_and_rebuilds(self):
@@ -118,10 +126,21 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
         for name in PRUNED:
             self.assertEqual((keep / name).read_bytes(), (restore / name).read_bytes())
             self.assertFalse((pruned / name).exists())
+        # Sibling rows are no longer pruned, but outputs of earlier builders
+        # recorded them in the ledger: such a ledger still regenerates them.
+        earlier = self.work / "earlier-ledger"
+        earlier.mkdir()
+        for name in ("build.env", "onion_index_bin_hashes.bin", "onion_data_bin_hashes.bin"):
+            shutil.copyfile(keep / name, earlier / name)
+        (earlier / "pruned-intermediates.tsv").write_text("".join(
+            f"{name}\t{(keep / name).stat().st_size}\t{digest(keep / name)}\t11-build-root-bundle-payload\n"
+            for name in SIBLING_ROWS))
         rows = self.work / "rows"
-        self.run_command([sys.executable, rebuild, pruned, rows, "--builder", BUILDER,
+        self.run_command([sys.executable, rebuild, earlier, rows, "--builder", BUILDER,
                           "--kind", "sibling-rows", "--snapshot", self.work / "missing-snapshot"], "rows")
-        self.assertEqual(set(p.name for p in rows.iterdir()), {"merkle_onion_sib_rows_index.bin", "merkle_onion_sib_rows_data.bin", "rebuild-report.json"})
+        self.assertEqual(set(p.name for p in rows.iterdir()), {*SIBLING_ROWS, "rebuild-report.json"})
+        for name in SIBLING_ROWS:
+            self.assertEqual((keep / name).read_bytes(), (rows / name).read_bytes())
         self.run_command([sys.executable, rebuild, pruned, restore, "--builder", BUILDER], "refuse-existing", success=False)
         self.assertEqual((keep / "utxo_set.bin").read_bytes(), (restore / "utxo_set.bin").read_bytes())
 
@@ -143,10 +162,22 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
         for name in PRUNED - {"utxo_set.bin"}:
             self.assertTrue((failed_payload / name).is_file())
 
-    def test_rows_remain_available_without_ffi(self):
-        output = self.build("no-ffi", True, ffi=False)
-        for name in ("merkle_onion_sib_rows_index.bin", "merkle_onion_sib_rows_data.bin"):
-            self.assertTrue((output / name).is_file())
+    def test_server_db_holds_the_raw_onion_tables_only(self):
+        output = self.build("raw", True)
+        manifest = (output / "server-db/MANIFEST.toml").read_text()
+        for name in RAW_ONION:
+            self.assertEqual((output / name).read_bytes(), (output / "server-db" / name).read_bytes(), name)
+            self.assertIn(f'"{name}" = "', manifest)
+        listed = manifest + (output / "all-artifacts.manifest.sha256").read_text()
+        for name in NTT_FORM:
+            self.assertFalse((output / name).exists(), name)
+            self.assertFalse((output / "server-db" / name).exists(), name)
+            self.assertNotIn(name, listed)
+
+    def test_onion_ffi_request_is_refused(self):
+        output = self.build("ffi", False, extra_env={"RUN_ONION_FFI": "1"})
+        self.assertIn("RUN_ONION_FFI is gone", (self.work / "ffi.log").read_text())
+        self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

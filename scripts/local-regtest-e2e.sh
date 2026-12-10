@@ -16,7 +16,7 @@ EXPECTED_MUHASH=${EXPECTED_MUHASH:-"5b93564046e31a3798231c767eb24e45dd818b77ae02
 NETWORK_MAGIC=${NETWORK_MAGIC:-"fabfb5da"}
 ANCHOR_HEIGHT=${ANCHOR_HEIGHT:-"111"}
 CORE_VERSION=${CORE_VERSION:-"Bitcoin Core v31.0.0"}
-ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-"3328"}
+ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-"7680"}
 ISSUED_AT=${ISSUED_AT:-"1800000000"}
 PARTITIONS=${PARTITIONS:-"4"}
 KEEP_TMP=${KEEP_TMP:-"0"}
@@ -25,10 +25,26 @@ KEEP_TMP=${KEEP_TMP:-"0"}
 TEST_BUILDER_SEED_HEX=${TEST_BUILDER_SEED_HEX:-"0707070707070707070707070707070707070707070707070707070707070707"}
 
 # Stable golden values for the committed regtest fixture and fixed test key.
+# The Onion root, and with it the payload and the bundle, depend on the bin
+# size: 7680 is the default, 3328 the size of the generations built before it.
 EXPECTED_BUCKET_ROOT=${EXPECTED_BUCKET_ROOT:-"d75ea9f795defe239a08f371a2954b0e2150ee72bc65612ecdfa27b0f8a5a280"}
-EXPECTED_ONION_ROOT=${EXPECTED_ONION_ROOT:-"61aa94907bdeb13b3ff243c0e011ccf08d4c77cb78bbc6bb43cdec0c2eb9e64e"}
-EXPECTED_PAYLOAD_SHA256=${EXPECTED_PAYLOAD_SHA256:-"a68844b221ebf5b0aa882b94af6ae39ea1144f033375af005df8bf6189ead789"}
-EXPECTED_BUNDLE_SHA256=${EXPECTED_BUNDLE_SHA256:-"4696d334cd717715cdd34ca03a771b79e8470ee6327489976606a240427860f4"}
+case "$ONION_ENTRY_SIZE" in
+    7680)
+        EXPECTED_ONION_ROOT=${EXPECTED_ONION_ROOT:-"d199520cc5fc93d2ff9946d941440baea7c38e47581aa8ac6ef83466f3c45417"}
+        EXPECTED_PAYLOAD_SHA256=${EXPECTED_PAYLOAD_SHA256:-"4486c78580160b210913341e18238d9892b2c2a370737337b57defca959b5ade"}
+        EXPECTED_BUNDLE_SHA256=${EXPECTED_BUNDLE_SHA256:-"2572f8971d236557eecedca6d546e369b41fda418579b49a03940ab62add0403"}
+        ;;
+    3328)
+        EXPECTED_ONION_ROOT=${EXPECTED_ONION_ROOT:-"61aa94907bdeb13b3ff243c0e011ccf08d4c77cb78bbc6bb43cdec0c2eb9e64e"}
+        EXPECTED_PAYLOAD_SHA256=${EXPECTED_PAYLOAD_SHA256:-"a68844b221ebf5b0aa882b94af6ae39ea1144f033375af005df8bf6189ead789"}
+        EXPECTED_BUNDLE_SHA256=${EXPECTED_BUNDLE_SHA256:-"4696d334cd717715cdd34ca03a771b79e8470ee6327489976606a240427860f4"}
+        ;;
+    *)
+        EXPECTED_ONION_ROOT=${EXPECTED_ONION_ROOT:-""}
+        EXPECTED_PAYLOAD_SHA256=${EXPECTED_PAYLOAD_SHA256:-""}
+        EXPECTED_BUNDLE_SHA256=${EXPECTED_BUNDLE_SHA256:-""}
+        ;;
+esac
 # The receipt and full output manifest include the temporary bundle path, so
 # the script compares two runs byte-for-byte but does not pin cross-run hashes.
 EXPECTED_RECEIPT_SHA256=${EXPECTED_RECEIPT_SHA256:-""}
@@ -97,6 +113,49 @@ assert_eq() {
 
 run_builder() {
     "$BIN" "$@"
+}
+
+# A full build serves the raw Onion tables. The NTT-form tables are derived on
+# the serving host: they must be neither built nor listed here.
+check_onion_server_db() {
+    local out_dir=$1
+    local rel
+    for rel in \
+        onion_packed_entries.bin \
+        onion_index_bins.bin \
+        onion_chunk_cuckoo.bin \
+        onion_index_meta.bin \
+        onion_data_bin_hashes.bin \
+        onion_index_bin_hashes.bin \
+        merkle_onion_root.bin \
+        merkle_onion_roots.bin \
+        merkle_onion_tree_tops.bin \
+        merkle_onion_sib_rows_index.bin \
+        merkle_onion_sib_rows_data.bin; do
+        [[ -f "$out_dir/server-db/$rel" ]] || {
+            printf 'error: server-db lacks raw Onion table: %s\n' "$rel" >&2
+            exit 1
+        }
+        cmp -s "$out_dir/$rel" "$out_dir/server-db/$rel" || {
+            printf 'error: server-db copy differs from the build output: %s\n' "$rel" >&2
+            exit 1
+        }
+        grep -q "^\"$rel\" = \"[0-9a-f]\{64\}\"\$" "$out_dir/server-db/MANIFEST.toml" || {
+            printf 'error: server-db manifest does not list: %s\n' "$rel" >&2
+            exit 1
+        }
+    done
+    for rel in \
+        onion_shared_ntt.bin \
+        onion_index_all.bin \
+        merkle_onion_sib_index.bin \
+        merkle_onion_sib_data.bin; do
+        if [[ -e "$out_dir/$rel" || -e "$out_dir/server-db/$rel" ]] ||
+            grep -q "$rel" "$out_dir/server-db/MANIFEST.toml" "$out_dir/all-artifacts.manifest.sha256"; then
+            printf 'error: an NTT-form table was built or listed: %s\n' "$rel" >&2
+            exit 1
+        fi
+    done
 }
 
 run_once() {
@@ -189,8 +248,6 @@ run_once() {
 cd "$REPO_ROOT"
 cargo build -q -p pir-attested-builder
 BIN=${BIN:-"$REPO_ROOT/target/debug/pir-attested-builder"}
-cargo build -q -p onionffi --features ffi
-ONIONFFI_BIN=${ONIONFFI_BIN:-"$REPO_ROOT/target/debug/onionffi"}
 
 mkdir -p "$WORK" "$LOG_DIR"
 printf '# deterministic local-regtest-e2e test key\nsecret_seed_hex=%s\n' "$TEST_BUILDER_SEED_HEX" > "$KEY_FILE"
@@ -237,8 +294,6 @@ PARTITIONS="$PARTITIONS" \
 OUT_DIR="$V2_DIR" \
 BIN="$BIN" \
 SKIP_CARGO_BUILD=1 \
-RUN_ONION_FFI=1 \
-ONIONFFI_BIN="$ONIONFFI_BIN" \
 WRITE_RECEIPT=0 \
 EMIT_SEV_SNP_QUOTE=0 \
 BUILD_EVIDENCE_VERSION=2 \
@@ -259,6 +314,8 @@ for rel in \
         exit 1
     }
 done
+
+check_onion_server_db "$V2_DIR"
 
 V2_EVIDENCE_LOG="$V2_DIR/logs/15-write-build-evidence.out"
 grep -qx 'evidence_version=2' "$V2_EVIDENCE_LOG"
@@ -301,6 +358,20 @@ if SNAPSHOT="$FIXTURE" \
     exit 1
 fi
 grep -q 'BUILD_EVIDENCE_VERSION=2 requires a full snapshot build' "$LOG_DIR/rejected-roots-only-v2.out"
+
+if SNAPSHOT="$FIXTURE" \
+    EXPECTED_MUHASH="$EXPECTED_MUHASH" \
+    NETWORK_MAGIC="$NETWORK_MAGIC" \
+    ANCHOR_HEIGHT="$ANCHOR_HEIGHT" \
+    OUT_DIR="$WORK/rejected-onion-ffi" \
+    BIN="$BIN" \
+    SKIP_CARGO_BUILD=1 \
+    RUN_ONION_FFI=1 \
+    "$REPO_ROOT/scripts/build-snapshot-database.sh" > "$LOG_DIR/rejected-onion-ffi.out" 2>&1; then
+    printf 'error: RUN_ONION_FFI=1 must be refused\n' >&2
+    exit 1
+fi
+grep -q 'RUN_ONION_FFI is gone' "$LOG_DIR/rejected-onion-ffi.out"
 
 # Derive a second, syntactically valid regtest snapshot deterministically from
 # the committed fixture. The builder recomputes its MuHash below; this keeps a
@@ -346,8 +417,6 @@ ISSUED_AT="$ISSUED_AT" \
 OUT_DIR="$DELTA_DIR" \
 BIN="$BIN" \
 SKIP_CARGO_BUILD=1 \
-RUN_ONION_FFI=1 \
-ONIONFFI_BIN="$ONIONFFI_BIN" \
 WRITE_RECEIPT=0 \
 EMIT_SEV_SNP_QUOTE=0 \
 ROOTS_ONLY=0 \
@@ -369,6 +438,8 @@ for rel in \
         exit 1
     }
 done
+
+check_onion_server_db "$DELTA_DIR"
 
 DELTA_PAYLOAD_LOG="$DELTA_DIR/logs/13-build-delta-root-bundle-payload.out"
 DELTA_EVIDENCE_LOG="$DELTA_DIR/logs/17-write-build-evidence.out"

@@ -23,6 +23,10 @@
 #   TEE_IMAGE_MEASUREMENT, EMIT_SEV_SNP_QUOTE.
 #   BUILD_EVIDENCE_VERSION 1 for the legacy/v1-compatible path; 2 for a
 #                     native full-build v2 delta (default 1).
+#   ONION_ENTRY_SIZE defaults to 7680.
+#
+# OnionPIR: as in build-snapshot-database.sh, this script produces and binds
+# the raw Onion tables. The NTT-form tables are derived on the serving host.
 
 set -euo pipefail
 
@@ -30,7 +34,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
 usage() {
-    sed -n '1,33p' "$0" >&2
+    sed -n '1,29p' "$0" >&2
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -309,14 +313,14 @@ stage_server_db() {
         merkle_bucket_tree_tops.bin
         onion_chunk_cuckoo.bin
         onion_data_bin_hashes.bin
-        onion_index_all.bin
         onion_index_bin_hashes.bin
+        onion_index_bins.bin
         onion_index_meta.bin
-        onion_shared_ntt.bin
+        onion_packed_entries.bin
         merkle_onion_root.bin
         merkle_onion_roots.bin
-        merkle_onion_sib_data.bin
-        merkle_onion_sib_index.bin
+        merkle_onion_sib_rows_data.bin
+        merkle_onion_sib_rows_index.bin
         merkle_onion_tree_tops.bin
     )
 
@@ -426,17 +430,18 @@ require_env NETWORK_MAGIC
 ((FROM_ANCHOR_HEIGHT < TO_ANCHOR_HEIGHT)) || fail "FROM_ANCHOR_HEIGHT must be < TO_ANCHOR_HEIGHT"
 
 CORE_VERSION=${CORE_VERSION:-unknown}
-ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-3328}
+ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-7680}
 ISSUED_AT=${ISSUED_AT:-0}
 RELEASE=${RELEASE:-1}
 SKIP_CARGO_BUILD=${SKIP_CARGO_BUILD:-0}
 WRITE_RECEIPT=${WRITE_RECEIPT:-auto}
 ROOTS_ONLY=${ROOTS_ONLY:-1}
-RUN_ONION_FFI=${RUN_ONION_FFI:-0}
 STAGE_SERVER_DB=${STAGE_SERVER_DB:-1}
+if is_truthy "${RUN_ONION_FFI:-0}"; then
+    fail "RUN_ONION_FFI is gone: the NTT tables are derived on the serving host, not built here"
+fi
 if is_truthy "$ROOTS_ONLY"; then
     STAGE_SERVER_DB=0
-    RUN_ONION_FFI=0
 fi
 WRITE_BUILD_EVIDENCE=${WRITE_BUILD_EVIDENCE:-1}
 BUILD_EVIDENCE_VERSION=${BUILD_EVIDENCE_VERSION:-1}
@@ -453,9 +458,6 @@ SERVER_DB_DIR=${SERVER_DB_DIR:-"$OUT_DIR/server-db"}
     fail "BUILD_EVIDENCE_VERSION must be 1 or 2"
 if [[ "$BUILD_EVIDENCE_VERSION" == "2" ]] && is_truthy "$ROOTS_ONLY"; then
     fail "BUILD_EVIDENCE_VERSION=2 requires a full delta build, not ROOTS_ONLY=1"
-fi
-if [[ "$BUILD_EVIDENCE_VERSION" == "2" ]] && ! is_truthy "$RUN_ONION_FFI"; then
-    fail "BUILD_EVIDENCE_VERSION=2 requires RUN_ONION_FFI=1 for the final scanner-verified server layout"
 fi
 DIRECT_ORAM_INDEX_SLOTS_PER_BIN=${DIRECT_ORAM_INDEX_SLOTS_PER_BIN:-4}
 DIRECT_ORAM_INDEX_HASH_FNS=${DIRECT_ORAM_INDEX_HASH_FNS:-2}
@@ -485,7 +487,6 @@ ENV_FILE="$OUT_DIR/build.env"
     printf 'onion_entry_size=%s\n' "$ONION_ENTRY_SIZE"
     printf 'issued_at=%s\n' "$ISSUED_AT"
     printf 'roots_only=%s\n' "$ROOTS_ONLY"
-    printf 'run_onion_ffi=%s\n' "$RUN_ONION_FFI"
     printf 'build_evidence_version=%s\n' "$BUILD_EVIDENCE_VERSION"
     printf 'builder_git_commit=%s\n' "$BUILDER_GIT_COMMIT"
     printf 'tee_platform=%s\n' "$TEE_PLATFORM"
@@ -508,22 +509,6 @@ else
 fi
 [[ -x "$BIN" ]] || fail "pir-attested-builder binary is not executable: $BIN"
 printf 'builder_bin=%s\n' "$BIN" | tee -a "$SUMMARY"
-
-if is_truthy "$RUN_ONION_FFI"; then
-    if ! is_truthy "$SKIP_CARGO_BUILD"; then
-        if is_truthy "$RELEASE"; then
-            cargo build -q --release -p onionffi --features ffi
-            ONIONFFI_BIN=${ONIONFFI_BIN:-"$REPO_ROOT/target/release/onionffi"}
-        else
-            cargo build -q -p onionffi --features ffi
-            ONIONFFI_BIN=${ONIONFFI_BIN:-"$REPO_ROOT/target/debug/onionffi"}
-        fi
-    else
-        require_env ONIONFFI_BIN
-    fi
-    [[ -x "$ONIONFFI_BIN" ]] || fail "onionffi binary is not executable: $ONIONFFI_BIN"
-    printf 'onionffi_bin=%s\n' "$ONIONFFI_BIN" | tee -a "$SUMMARY"
-fi
 
 run_step 01-materialize-from-utxo-set \
     "$BIN" materialize-utxo-set \
@@ -647,11 +632,6 @@ if is_truthy "$ROOTS_ONLY"; then
     onion_merkle_args+=(--root-only)
 fi
 run_step 12-build-onion-merkle "${onion_merkle_args[@]}"
-
-if is_truthy "$RUN_ONION_FFI"; then
-    run_step 12b-onionffi-preprocess-all \
-        "$ONIONFFI_BIN" preprocess-all "$OUT_DIR" 256
-fi
 
 remove_roots_only_files \
     "$OUT_DIR/delta_grouped.bin" \

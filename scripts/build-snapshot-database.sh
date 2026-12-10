@@ -5,6 +5,12 @@
 #   snapshot.dat + expected Core MuHash -> flat UTXO set -> PIR database files
 #   -> root-bundle payload -> optional TEE/local signature -> manifests.
 #
+# OnionPIR: this script produces the raw Onion tables (packed entries, index
+# bins, cuckoo tables, leaf hashes, Merkle roots, sibling rows) and binds them.
+# The NTT-form tables an OnionPIR server reads are a deterministic function of
+# those files and of the server's FHE parameters; the serving host derives
+# them (BitcoinPIR `onion-prepare`). They are not built or attested here.
+#
 # Required environment:
 #   SNAPSHOT          Core dumptxoutset v2 snapshot path.
 #   EXPECTED_MUHASH   Core gettxoutsetinfo muhash display hex.
@@ -14,13 +20,13 @@
 # Common optional environment:
 #   OUT_DIR           Output directory. Must not exist, or must be empty.
 #   CORE_VERSION      Receipt-only version string, default "unknown".
-#   ONION_ENTRY_SIZE  Default 3328.
+#   ONION_ENTRY_SIZE  Bytes of one OnionPIR bin (a database-format constant).
+#                     Default 7680.
 #   PARTITIONS        Default 4.
 #   ISSUED_AT         Root payload issued-at unix time. Default 0 for byte-stable
 #                     cross-builder payloads; set explicitly for production.
 #   BUILDER_KEY       If set, sign root-bundle-payload.bin with this key file.
 #   WRITE_RECEIPT     1/0/auto. auto writes a receipt only when BUILDER_KEY is set.
-#   RUN_ONION_FFI     1 to build onionffi --features ffi and run preprocess-all.
 #   BIN               Existing pir-attested-builder binary path.
 #   SKIP_CARGO_BUILD  1 to skip cargo build and require BIN.
 #   RELEASE           1 for target/release (default), 0 for target/debug.
@@ -43,9 +49,10 @@
 #   TEE_IMAGE_MEASUREMENT Hex measurement bytes, or none. Default none.
 #   EMIT_SEV_SNP_QUOTE 1 to call /dev/sev-guest and write
 #                     build-evidence.sev-snp-report.bin. Default 0.
-#   PRUNE_INTERMEDIATES 1 to release reproducible intermediates after their
-#                     last consumer in a full build. Default 0. Records hashes
-#                     in pruned-intermediates.tsv; see rebuild script.
+#   PRUNE_INTERMEDIATES 1 to release reproducible intermediates (utxo_set.bin,
+#                     onion_index.bin) after their last consumer in a full
+#                     build. Default 0. Records hashes in
+#                     pruned-intermediates.tsv; see rebuild script.
 #
 # Subcommands:
 #   stage-server-db <out-dir> [server-db-dir]
@@ -58,7 +65,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
 usage() {
-    sed -n '1,50p' "$0" >&2
+    sed -n '1,60p' "$0" >&2
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -117,7 +124,8 @@ remove_roots_only_files() {
 }
 
 # Only called for outputs of successful stages in this fresh OUT_DIR. Keep
-# the snapshot, Direct ORAM inputs, and raw Onion tables used by v2 scanners.
+# the snapshot, Direct ORAM inputs, and the raw Onion tables: the v2 scanner
+# reads them and server-db/ serves them.
 prune_intermediates() {
     if [[ "$PRUNE_INTERMEDIATES" != "1" ]] || is_truthy "$ROOTS_ONLY"; then
         return
@@ -127,7 +135,7 @@ prune_intermediates() {
     local name path bytes digest
     for name in "$@"; do
         case "$name" in
-            utxo_set.bin|onion_index.bin|merkle_onion_sib_rows_index.bin|merkle_onion_sib_rows_data.bin) ;;
+            utxo_set.bin|onion_index.bin) ;;
             *) fail "unsupported intermediate: $name" ;;
         esac
         path="$OUT_DIR/$name"
@@ -366,14 +374,14 @@ stage_server_db() {
         merkle_bucket_tree_tops.bin
         onion_chunk_cuckoo.bin
         onion_data_bin_hashes.bin
-        onion_index_all.bin
         onion_index_bin_hashes.bin
+        onion_index_bins.bin
         onion_index_meta.bin
-        onion_shared_ntt.bin
+        onion_packed_entries.bin
         merkle_onion_root.bin
         merkle_onion_roots.bin
-        merkle_onion_sib_data.bin
-        merkle_onion_sib_index.bin
+        merkle_onion_sib_rows_data.bin
+        merkle_onion_sib_rows_index.bin
         merkle_onion_tree_tops.bin
     )
 
@@ -497,20 +505,20 @@ require_env ANCHOR_HEIGHT
 [[ "$ANCHOR_HEIGHT" =~ ^[0-9]+$ ]] || fail "ANCHOR_HEIGHT must be an integer"
 
 CORE_VERSION=${CORE_VERSION:-unknown}
-ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-3328}
+ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-7680}
 PARTITIONS=${PARTITIONS:-4}
 ISSUED_AT=${ISSUED_AT:-0}
 RELEASE=${RELEASE:-1}
-RUN_ONION_FFI=${RUN_ONION_FFI:-0}
 SKIP_CARGO_BUILD=${SKIP_CARGO_BUILD:-0}
 WRITE_RECEIPT=${WRITE_RECEIPT:-auto}
-PUSH_BATCH_ENTRIES=${PUSH_BATCH_ENTRIES:-256}
 ROOTS_ONLY=${ROOTS_ONLY:-0}
 PRUNE_INTERMEDIATES=${PRUNE_INTERMEDIATES:-0}
 STAGE_SERVER_DB=${STAGE_SERVER_DB:-1}
+if is_truthy "${RUN_ONION_FFI:-0}"; then
+    fail "RUN_ONION_FFI is gone: the NTT tables are derived on the serving host, not built here"
+fi
 if is_truthy "$ROOTS_ONLY"; then
     STAGE_SERVER_DB=0
-    RUN_ONION_FFI=0
 fi
 WRITE_BUILD_EVIDENCE=${WRITE_BUILD_EVIDENCE:-1}
 BUILD_EVIDENCE_VERSION=${BUILD_EVIDENCE_VERSION:-1}
@@ -524,15 +532,11 @@ SERVER_DB_DIR=${SERVER_DB_DIR:-"$OUT_DIR/server-db"}
 [[ "$ONION_ENTRY_SIZE" =~ ^[1-9][0-9]*$ ]] || fail "ONION_ENTRY_SIZE must be positive"
 [[ "$PARTITIONS" =~ ^[1-9][0-9]*$ ]] || fail "PARTITIONS must be positive"
 [[ "$ISSUED_AT" =~ ^-?[0-9]+$ ]] || fail "ISSUED_AT must be an integer"
-[[ "$PUSH_BATCH_ENTRIES" =~ ^[1-9][0-9]*$ ]] || fail "PUSH_BATCH_ENTRIES must be positive"
 [[ "$PRUNE_INTERMEDIATES" == "0" || "$PRUNE_INTERMEDIATES" == "1" ]] || fail "PRUNE_INTERMEDIATES must be 0 or 1"
 [[ "$BUILD_EVIDENCE_VERSION" == "1" || "$BUILD_EVIDENCE_VERSION" == "2" ]] ||
     fail "BUILD_EVIDENCE_VERSION must be 1 or 2"
 if [[ "$BUILD_EVIDENCE_VERSION" == "2" ]] && is_truthy "$ROOTS_ONLY"; then
     fail "BUILD_EVIDENCE_VERSION=2 requires a full snapshot build, not ROOTS_ONLY=1"
-fi
-if [[ "$BUILD_EVIDENCE_VERSION" == "2" ]] && ! is_truthy "$RUN_ONION_FFI"; then
-    fail "BUILD_EVIDENCE_VERSION=2 requires RUN_ONION_FFI=1 for the final scanner-verified server layout"
 fi
 DIRECT_ORAM_INDEX_SLOTS_PER_BIN=${DIRECT_ORAM_INDEX_SLOTS_PER_BIN:-4}
 DIRECT_ORAM_INDEX_HASH_FNS=${DIRECT_ORAM_INDEX_HASH_FNS:-2}
@@ -559,7 +563,6 @@ ENV_FILE="$OUT_DIR/build.env"
     printf 'onion_entry_size=%s\n' "$ONION_ENTRY_SIZE"
     printf 'partitions=%s\n' "$PARTITIONS"
     printf 'issued_at=%s\n' "$ISSUED_AT"
-    printf 'run_onion_ffi=%s\n' "$RUN_ONION_FFI"
     printf 'roots_only=%s\n' "$ROOTS_ONLY"
     printf 'prune_intermediates=%s\n' "$PRUNE_INTERMEDIATES"
     printf 'build_evidence_version=%s\n' "$BUILD_EVIDENCE_VERSION"
@@ -584,22 +587,6 @@ else
 fi
 [[ -x "$BIN" ]] || fail "pir-attested-builder binary is not executable: $BIN"
 printf 'builder_bin=%s\n' "$BIN" | tee -a "$SUMMARY"
-
-if is_truthy "$RUN_ONION_FFI"; then
-    if ! is_truthy "$SKIP_CARGO_BUILD"; then
-        if is_truthy "$RELEASE"; then
-            cargo build -q --release -p onionffi --features ffi
-            ONIONFFI_BIN=${ONIONFFI_BIN:-"$REPO_ROOT/target/release/onionffi"}
-        else
-            cargo build -q -p onionffi --features ffi
-            ONIONFFI_BIN=${ONIONFFI_BIN:-"$REPO_ROOT/target/debug/onionffi"}
-        fi
-    else
-        require_env ONIONFFI_BIN
-    fi
-    [[ -x "$ONIONFFI_BIN" ]] || fail "onionffi binary is not executable: $ONIONFFI_BIN"
-    printf 'onionffi_bin=%s\n' "$ONIONFFI_BIN" | tee -a "$SUMMARY"
-fi
 
 run_step 01-materialize-utxo-set \
     "$BIN" materialize-utxo-set \
@@ -662,8 +649,7 @@ run_step 07-build-onion-data-cuckoo \
 
 remove_roots_only_files \
     "$OUT_DIR/onion_packed_entries.bin" \
-    "$OUT_DIR/onion_chunk_cuckoo.bin" \
-    "$OUT_DIR/onion_shared_ntt.bin"
+    "$OUT_DIR/onion_chunk_cuckoo.bin"
 
 run_step 08-build-onion-index-cuckoo \
     "$BIN" build-onion-index-cuckoo \
@@ -674,7 +660,6 @@ run_step 08-build-onion-index-cuckoo \
 
 remove_roots_only_files \
     "$OUT_DIR/onion_index.bin" \
-    "$OUT_DIR/onion_index_all.bin" \
     "$OUT_DIR/onion_index_bins.bin" \
     "$OUT_DIR/onion_index_meta.bin"
 
@@ -696,14 +681,9 @@ remove_roots_only_files \
     "$OUT_DIR/merkle_onion_tree_tops.bin" \
     "$OUT_DIR/merkle_onion_roots.bin" \
     "$OUT_DIR/merkle_onion_sib_rows_index.bin" \
-    "$OUT_DIR/merkle_onion_sib_rows_data.bin" \
-    "$OUT_DIR/merkle_onion_sib_index.bin" \
-    "$OUT_DIR/merkle_onion_sib_data.bin"
+    "$OUT_DIR/merkle_onion_sib_rows_data.bin"
 
-if is_truthy "$RUN_ONION_FFI"; then
-    run_step 10-onionffi-preprocess-all \
-        "$ONIONFFI_BIN" preprocess-all "$OUT_DIR" "$PUSH_BATCH_ENTRIES"
-fi
+# There is no step 10: it was the NTT preprocessing (see the header).
 
 index_bins=$(kv "$LOG_DIR/03-build-index-cuckoo.out" "bins_per_table")
 chunk_bins=$(kv "$LOG_DIR/04-build-chunk-cuckoo.out" "bins_per_table")
@@ -739,14 +719,10 @@ run_step 11-build-root-bundle-payload \
     "$ISSUED_AT" \
     "$OUT_DIR/root-bundle-payload.bin"
 
-# These hashes are part of the root payload. Releasing them earlier would
-# change its named roots. Raw packed entries/index bins stay for evidence's
-# full leaf-content scan, even though final serving files now also exist.
+# This hash is part of the root payload. Releasing the file earlier would
+# change the payload's named roots. Raw packed entries, index bins and sibling
+# rows stay: evidence scans the leaf contents, and server-db/ serves them.
 prune_intermediates 11-build-root-bundle-payload onion_index.bin
-if is_truthy "$RUN_ONION_FFI"; then
-    prune_intermediates 11-build-root-bundle-payload \
-        merkle_onion_sib_rows_index.bin merkle_onion_sib_rows_data.bin
-fi
 
 if [[ -n "${BUILDER_KEY:-}" ]]; then
     [[ -f "$BUILDER_KEY" ]] || fail "BUILDER_KEY does not exist: $BUILDER_KEY"
