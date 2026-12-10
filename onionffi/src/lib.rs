@@ -983,10 +983,10 @@ mod tests {
 
     #[test]
     fn default_onion_shape_bits_per_coeff_is_stable() {
-        assert_eq!(bits_per_coeff(3328, 2048), Some(13));
-        let payload: Vec<u8> = (0..=255).cycle().take(3328).collect();
-        let coeffs = pack_bytes_into_coefficients(&payload, 3328, 2048);
-        assert_eq!(coeffs.len(), 2048);
+        assert_eq!(bits_per_coeff(7680, 4096), Some(15));
+        let payload: Vec<u8> = (0..=255).cycle().take(7680).collect();
+        let coeffs = pack_bytes_into_coefficients(&payload, 7680, 4096);
+        assert_eq!(coeffs.len(), 4096);
         assert_eq!(coeffs[0], 256);
         assert_ne!(coeffs[1], 0);
     }
@@ -1085,7 +1085,7 @@ mod tests {
         let output = temp_test_path("shared-ntt");
         let _ = std::fs::remove_file(&input);
         let _ = std::fs::remove_file(&output);
-        let payload: Vec<u8> = (0..=255).cycle().take(3328).collect();
+        let payload: Vec<u8> = (0..=255).cycle().take(7680).collect();
         std::fs::write(&input, &payload).unwrap();
 
         let report = preprocess_data_ntt_file(
@@ -1101,7 +1101,7 @@ mod tests {
         let _ = std::fs::remove_file(&output);
 
         assert_eq!(report.input_entries, 1);
-        assert_eq!(report.entry_size, 3328);
+        assert_eq!(report.entry_size, 7680);
         assert_eq!(output_bytes, report.output_bytes);
         assert_eq!(
             report.output_bytes,
@@ -1119,16 +1119,16 @@ mod tests {
         let _ = std::fs::remove_file(&meta_path);
         let _ = std::fs::remove_file(&output);
 
-        let mut raw_bins = vec![0u8; 2 * 3328];
+        let mut raw_bins = vec![0u8; 2 * 7680];
         raw_bins[0] = 7;
-        raw_bins[3328] = 9;
+        raw_bins[7680] = 9;
         std::fs::write(&bins, raw_bins).unwrap();
 
         let mut meta = Vec::new();
         meta.extend_from_slice(&ONION_INDEX_META_MAGIC.to_le_bytes());
         meta.extend_from_slice(&2u32.to_le_bytes());
         meta.extend_from_slice(&2u32.to_le_bytes());
-        meta.extend_from_slice(&221u32.to_le_bytes());
+        meta.extend_from_slice(&512u32.to_le_bytes());
         meta.extend_from_slice(&1u32.to_le_bytes());
         meta.extend_from_slice(&0x71a2ef38b4c90d15u64.to_le_bytes());
         meta.extend_from_slice(&0xd4e5f6a7b8c91023u64.to_le_bytes());
@@ -1143,7 +1143,7 @@ mod tests {
 
         assert_eq!(report.k, 2);
         assert_eq!(report.bins_per_table, 1);
-        assert_eq!(report.entry_size, 3328);
+        assert_eq!(report.entry_size, 7680);
         assert_eq!(report.anchor_bytes, 0);
         assert_eq!(bytes.len() as u64, report.output_bytes);
         assert_eq!(read_u64_le(&bytes, 0), ONION_INDEX_ALL_MAGIC);
@@ -1159,19 +1159,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
 
-        let payload: Vec<u8> = (0..=255).cycle().take(3328).collect();
+        let payload: Vec<u8> = (0..=255).cycle().take(7680).collect();
         std::fs::write(dir.join(ONION_PACKED_ENTRIES_FILENAME), &payload).unwrap();
 
-        let mut raw_bins = vec![0u8; 2 * 3328];
+        let mut raw_bins = vec![0u8; 2 * 7680];
         raw_bins[0] = 7;
-        raw_bins[3328] = 9;
+        raw_bins[7680] = 9;
         std::fs::write(dir.join(ONION_INDEX_BINS_FILENAME), raw_bins).unwrap();
 
         let mut index_meta = Vec::new();
         index_meta.extend_from_slice(&ONION_INDEX_META_MAGIC.to_le_bytes());
         index_meta.extend_from_slice(&2u32.to_le_bytes());
         index_meta.extend_from_slice(&2u32.to_le_bytes());
-        index_meta.extend_from_slice(&221u32.to_le_bytes());
+        index_meta.extend_from_slice(&512u32.to_le_bytes());
         index_meta.extend_from_slice(&1u32.to_le_bytes());
         index_meta.extend_from_slice(&0x71a2ef38b4c90d15u64.to_le_bytes());
         index_meta.extend_from_slice(&0xd4e5f6a7b8c91023u64.to_le_bytes());
@@ -1181,19 +1181,19 @@ mod tests {
         let mut sib_index = Vec::new();
         sib_index.extend_from_slice(&SIBLING_ROWS_INDEX_MAGIC.to_le_bytes());
         sib_index.extend_from_slice(&2u32.to_le_bytes());
-        sib_index.extend_from_slice(&104u32.to_le_bytes());
+        sib_index.extend_from_slice(&240u32.to_le_bytes());
         sib_index.extend_from_slice(&0u32.to_le_bytes());
-        sib_index.extend_from_slice(&3328u32.to_le_bytes());
+        sib_index.extend_from_slice(&7680u32.to_le_bytes());
         std::fs::write(dir.join(ONION_MERKLE_SIB_ROWS_INDEX_FILENAME), sib_index).unwrap();
 
         let mut sib_data = Vec::new();
         sib_data.extend_from_slice(&SIBLING_ROWS_DATA_MAGIC.to_le_bytes());
         sib_data.extend_from_slice(&2u32.to_le_bytes());
-        sib_data.extend_from_slice(&104u32.to_le_bytes());
+        sib_data.extend_from_slice(&240u32.to_le_bytes());
         sib_data.extend_from_slice(&1u32.to_le_bytes());
-        sib_data.extend_from_slice(&3328u32.to_le_bytes());
-        sib_data.extend_from_slice(&vec![0x11; 3328]);
-        sib_data.extend_from_slice(&vec![0x22; 3328]);
+        sib_data.extend_from_slice(&7680u32.to_le_bytes());
+        sib_data.extend_from_slice(&vec![0x11; 7680]);
+        sib_data.extend_from_slice(&vec![0x22; 7680]);
         std::fs::write(dir.join(ONION_MERKLE_SIB_ROWS_DATA_FILENAME), sib_data).unwrap();
 
         let report = preprocess_all_dir(

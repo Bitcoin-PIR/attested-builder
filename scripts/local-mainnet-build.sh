@@ -13,7 +13,7 @@ export EXPECTED_MUHASH=${EXPECTED_MUHASH:-"adbbcf0147d6a651cae435bece956566c091a
 export NETWORK_MAGIC=${NETWORK_MAGIC:-"f9beb4d9"}
 export ANCHOR_HEIGHT=${ANCHOR_HEIGHT:-"953383"}
 export CORE_VERSION=${CORE_VERSION:-"Bitcoin Core v31.0.0"}
-export ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-"3328"}
+export ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-"7680"}
 export PARTITIONS=${PARTITIONS:-"4"}
 
 # Keep the root payload byte-stable across builders unless the operator

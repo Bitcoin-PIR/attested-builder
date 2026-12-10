@@ -76,7 +76,7 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
             "SKIP_CARGO_BUILD": "1", "BIN": str(self.wrapper), "ONIONFFI_BIN": str(FFI),
             "RUN_ONION_FFI": str(int(ffi)), "PRUNE_INTERMEDIATES": str(int(prune)),
             "WRITE_RECEIPT": "0", "WRITE_BUILD_EVIDENCE": "1", "BUILD_EVIDENCE_VERSION": "2" if ffi else "1",
-            "ROOTS_ONLY": "0", "STAGE_SERVER_DB": "1", "ONION_ENTRY_SIZE": "3328",
+            "ROOTS_ONLY": "0", "STAGE_SERVER_DB": "1", "ONION_ENTRY_SIZE": "7680",
             "PARTITIONS": "4", "PUSH_BATCH_ENTRIES": "256", "ISSUED_AT": "0",
             "TEE_PLATFORM": "none", "TEE_IMAGE_MEASUREMENT": "none", "EMIT_SEV_SNP_QUOTE": "0",
             "BUILDER_GIT_COMMIT": "local-lifecycle-test", "FAIL_COMMAND": fail,

@@ -173,8 +173,9 @@ were written, and scratch cleanup.
 server and scatters each batch into the existing coefficient-major output.
 The FFI server holds at most 4096 input entries; `push_batch_entries` controls
 the smaller packing/push batches (default 256, limited by that server tile).
-With the pinned 2048-coefficient/u64 parameters, the FFI table and headered
-batch scratch file are each at most about 64 MiB. Packing buffers and FFI
+With the pinned `CONFIG_N4096_K2_PQ80` parameters (7680-byte entries, 8192 u64
+values per plaintext), the FFI table and headered batch scratch file are each
+at most about 256 MiB. Packing buffers and FFI
 working memory are additional. The final table
 is still full-sized, but no second full-sized headered copy is needed.
 
@@ -186,12 +187,20 @@ zeros. Empty input retains `params_info(0)`'s default output shape and produces
 a zero-filled file without allocating that table in memory. Each full tile
 writes 32 KiB at a time per coefficient row; storage latency can affect runtime.
 
-Local macOS release comparison on the retained 948454 input (948640 entries,
+With the earlier 2048-coefficient parameters (3328-byte entries), a local
+macOS release comparison on the retained 948454 input (948640 entries,
 default push batch) reduced peak RSS from 14.61 GiB to 80.3 MiB; elapsed time
 was 51.6 seconds before and 111.0 seconds after. The 15544090624-byte output
 matched both the old implementation and retained artifact byte-for-byte,
 including its 96 zero-padding slots per row. Its archival SHA-256 is
 `2f24fbf1c1dd5cd324141fa0c6a36cb5d1d1c739a66e5b2b53f53eae4040d07e`.
+
+A local macOS release run with the current parameters on the 976083 input
+(407104 entries, default push batch) took 112.8 seconds at 284 MiB peak RSS.
+Its 26709327872-byte output, with 448 zero-padding slots per row, matched the
+table that BitcoinPIR's `tools/db-builder` builds from the same snapshot with
+the same parameters byte-for-byte. Its SHA-256 is
+`4abb400b73423d7e07895fe257256a9931073c1a806121a1bdd0a8af635e4788`.
 
 ### Full-build disk budget
 
@@ -200,6 +209,15 @@ At retained height 948454, the top-level full-build artifacts total
 80.17 GB (74.66 GiB) together, before the OS, build tools, or other generations.
 This assumes same-filesystem hardlinks for `server-db/` and Direct ORAM staging;
 copy fallback needs more space.
+
+The byte figures in this section were taken with 3328-byte Onion entries. The
+two preprocessed Onion tables are larger with the current 7680-byte entries. At
+height 976083, `onion_shared_ntt.bin` is 26,709,327,872 bytes (15,812,526,080
+with 3328-byte entries) and `onion_index_all.bin` is 22,649,245,268 bytes
+(13,212,061,268); the other Onion files are about 0.33 GB smaller in total. A
+full build therefore needs about 20 GB more than these figures say, and the
+pruned file peak estimated below, 68.96 GB, becomes about 89 GB: more than the
+80 GB host holds.
 
 Set `PRUNE_INTERMEDIATES=1` for a full snapshot build to release reproducible
 files after their last successful consumer. The default is `0` for archival

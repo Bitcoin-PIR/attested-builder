@@ -14,7 +14,7 @@
 # Common optional environment:
 #   OUT_DIR           Output directory. Must not exist, or must be empty.
 #   CORE_VERSION      Receipt-only version string, default "unknown".
-#   ONION_ENTRY_SIZE  Default 3328.
+#   ONION_ENTRY_SIZE  Default 7680.
 #   PARTITIONS        Default 4.
 #   ISSUED_AT         Root payload issued-at unix time. Default 0 for byte-stable
 #                     cross-builder payloads; set explicitly for production.
@@ -497,7 +497,7 @@ require_env ANCHOR_HEIGHT
 [[ "$ANCHOR_HEIGHT" =~ ^[0-9]+$ ]] || fail "ANCHOR_HEIGHT must be an integer"
 
 CORE_VERSION=${CORE_VERSION:-unknown}
-ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-3328}
+ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-7680}
 PARTITIONS=${PARTITIONS:-4}
 ISSUED_AT=${ISSUED_AT:-0}
 RELEASE=${RELEASE:-1}

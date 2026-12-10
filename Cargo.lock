@@ -309,7 +309,7 @@ dependencies = [
 [[package]]
 name = "onionpir"
 version = "0.2.0"
-source = "git+https://github.com/Bitcoin-PIR/OnionPIRv2-fork.git?rev=3f815ba86bc8cb2db5d892a006c1ee7fcbaf7e4b#3f815ba86bc8cb2db5d892a006c1ee7fcbaf7e4b"
+source = "git+https://github.com/Bitcoin-PIR/OnionPIRv2-fork.git?rev=f2b8481be527b85c225ecef27e2fb4e1d4b75879#f2b8481be527b85c225ecef27e2fb4e1d4b75879"
 dependencies = [
  "cmake",
 ]

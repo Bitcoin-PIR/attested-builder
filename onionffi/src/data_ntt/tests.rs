@@ -10,13 +10,13 @@ fn fixture(label: &str) -> Scratch {
 // the old allocator left these bytes unspecified (the retained mainnet build
 // happened to get zero pages). No batching/scattering logic is shared here.
 fn full_table(raw: &[u8], dir: &Path) -> Vec<u8> {
-    let entries = raw.len() / 3328;
+    let entries = raw.len() / 7680;
     let p = onionpir::params_info(entries as u64);
     let mut coeffs = Vec::new();
-    for entry in raw.chunks_exact(3328) {
+    for entry in raw.chunks_exact(7680) {
         coeffs.extend(pack_bytes_into_coefficients(
             entry,
-            3328,
+            7680,
             p.poly_degree as usize,
         ));
     }
@@ -41,8 +41,8 @@ fn batches_match_full_table_across_shapes() {
         (1025, vec![256, 511, usize::MAX]),
         (4097, vec![256, 511, usize::MAX]),
     ] {
-        let raw: Vec<u8> = (0..count * 3328)
-            .map(|i| ((i * 73 + i / 3328 * 19) % 256) as u8)
+        let raw: Vec<u8> = (0..count * 7680usize)
+            .map(|i| ((i * 73 + i / 7680 * 19) % 256) as u8)
             .collect();
         std::fs::write(&input, &raw).unwrap();
         let expected = full_table(&raw, &dir.0);
@@ -97,7 +97,7 @@ fn failures_clean_owned_files_and_preserve_existing_output() {
     let dir = fixture("ntt-errors");
     let input = dir.0.join("input");
     let output = dir.0.join("output");
-    std::fs::write(&input, vec![0x51; MAX_BATCH_ENTRIES * 3328]).unwrap();
+    std::fs::write(&input, vec![0x51; MAX_BATCH_ENTRIES * 7680]).unwrap();
     let options = DataNttOptions {
         push_batch_entries: 256,
     };

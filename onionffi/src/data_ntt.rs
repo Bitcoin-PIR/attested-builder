@@ -2,7 +2,8 @@
 
 use super::*;
 
-// At the pinned 2048/u64 shape this limits the FFI table to about 64 MiB.
+// At the pinned shape (8192 u64 values per plaintext) this limits the FFI
+// table to about 256 MiB.
 const MAX_BATCH_ENTRIES: usize = 4096;
 
 struct Scratch(PathBuf);
