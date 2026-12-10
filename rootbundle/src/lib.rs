@@ -20,12 +20,18 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+pub mod v3;
+pub use v3::BuildParamsV3;
+
 /// Domain-separation prefix for bundle signatures. Versioned: any change
 /// to the payload layout must bump both this tag and `PAYLOAD_VERSION`.
 pub const SIGNING_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/root-bundle/v1\0";
 pub const PARAMS_HASH_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-params/v1\0";
 pub const PARAMS_HASH_V2_DOMAIN: &[u8] = b"BPIR_BUILD_PARAMS_V2\0";
 pub const SEED_TAG_PREFIX_V1: &[u8] = b"BitcoinPIR/seed/v1/";
+/// Seed domain of DB V3 (32-byte SHA-256 script keys). A V3 database never
+/// shares a cuckoo or tag seed with the V2 database of the same anchor.
+pub const SEED_TAG_PREFIX_V2: &[u8] = b"BitcoinPIR/seed/v2/";
 
 /// Payload layout version (field of the payload itself).
 pub const PAYLOAD_VERSION: u16 = 1;
@@ -198,27 +204,57 @@ pub fn derive_delta_seed_u64(domain: &str, anchor: &DeltaAnchor) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
 
+/// [`derive_snapshot_seed_u64`] in the DB V3 seed domain
+/// ([`SEED_TAG_PREFIX_V2`]).
+pub fn derive_snapshot_seed_u64_v3(domain: &str, anchor: &ChainAnchor) -> u64 {
+    let bytes = tagged_seed_hash_with_prefix(domain, SEED_TAG_PREFIX_V2, |h| {
+        absorb_snapshot_anchor(h, anchor)
+    });
+    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+}
+
+/// [`derive_delta_seed_u64`] in the DB V3 seed domain
+/// ([`SEED_TAG_PREFIX_V2`]).
+pub fn derive_delta_seed_u64_v3(domain: &str, anchor: &DeltaAnchor) -> u64 {
+    let bytes = tagged_seed_hash_with_prefix(domain, SEED_TAG_PREFIX_V2, |h| {
+        absorb_delta_anchor(h, anchor)
+    });
+    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+}
+
 fn tagged_snapshot_seed_hash(domain: &str, anchor: &ChainAnchor) -> [u8; 32] {
-    tagged_seed_hash(domain, |h| {
-        h.update(b"snapshot/");
-        h.update(anchor.height.to_le_bytes());
-        h.update(anchor.block_hash);
-    })
+    tagged_seed_hash(domain, |h| absorb_snapshot_anchor(h, anchor))
 }
 
 fn tagged_delta_seed_hash(domain: &str, anchor: &DeltaAnchor) -> [u8; 32] {
-    tagged_seed_hash(domain, |h| {
-        h.update(b"delta/");
-        h.update(anchor.from.height.to_le_bytes());
-        h.update(anchor.from.block_hash);
-        h.update(anchor.to.height.to_le_bytes());
-        h.update(anchor.to.block_hash);
-    })
+    tagged_seed_hash(domain, |h| absorb_delta_anchor(h, anchor))
+}
+
+fn absorb_snapshot_anchor(h: &mut Sha256, anchor: &ChainAnchor) {
+    h.update(b"snapshot/");
+    h.update(anchor.height.to_le_bytes());
+    h.update(anchor.block_hash);
+}
+
+fn absorb_delta_anchor(h: &mut Sha256, anchor: &DeltaAnchor) {
+    h.update(b"delta/");
+    h.update(anchor.from.height.to_le_bytes());
+    h.update(anchor.from.block_hash);
+    h.update(anchor.to.height.to_le_bytes());
+    h.update(anchor.to.block_hash);
 }
 
 fn tagged_seed_hash(domain: &str, absorb: impl FnOnce(&mut Sha256)) -> [u8; 32] {
+    tagged_seed_hash_with_prefix(domain, SEED_TAG_PREFIX_V1, absorb)
+}
+
+fn tagged_seed_hash_with_prefix(
+    domain: &str,
+    prefix: &[u8],
+    absorb: impl FnOnce(&mut Sha256),
+) -> [u8; 32] {
     let mut tag_hasher = Sha256::new();
-    tag_hasher.update(SEED_TAG_PREFIX_V1);
+    tag_hasher.update(prefix);
     tag_hasher.update(domain.as_bytes());
     let tag_hash = tag_hasher.finalize();
 
@@ -1128,5 +1164,64 @@ mod tests {
             SnapshotSeeds::derive(&different_height).index_master,
             seeds.index_master
         );
+    }
+
+    /// The DB V3 seed domain. Expected values come from an independent
+    /// implementation of the rule (the one that also reproduces the V1
+    /// vectors above), and equal `pir_core::seeds` in the BitcoinPIR repo.
+    #[test]
+    fn db_v3_seed_vectors_use_their_own_domain() {
+        let anchor = ChainAnchor {
+            block_hash: [0xab; 32],
+            height: 950_000,
+        };
+        let snapshot = |domain| derive_snapshot_seed_u64_v3(domain, &anchor);
+        assert_eq!(
+            snapshot(seed_domain::INDEX_CUCKOO_MASTER),
+            0x8616_481a_8930_5179
+        );
+        assert_eq!(
+            snapshot(seed_domain::CHUNK_CUCKOO_MASTER),
+            0x42c1_f676_2f1d_309a
+        );
+        assert_eq!(
+            snapshot(seed_domain::INDEX_TAG_FINGERPRINT),
+            0xac93_a0af_0a31_a935
+        );
+        assert_eq!(
+            snapshot(seed_domain::MERKLE_DATA_CUCKOO_MASTER),
+            0x123a_affa_8801_1b0c
+        );
+
+        let delta_anchor = DeltaAnchor {
+            from: ChainAnchor {
+                block_hash: [0x11; 32],
+                height: 940_611,
+            },
+            to: anchor,
+        };
+        let delta = |domain| derive_delta_seed_u64_v3(domain, &delta_anchor);
+        assert_eq!(
+            delta(seed_domain::INDEX_CUCKOO_MASTER),
+            0xc1db_c0b9_07ae_7d81
+        );
+        assert_eq!(
+            delta(seed_domain::CHUNK_CUCKOO_MASTER),
+            0xeb53_0cc9_83d1_d9db
+        );
+        assert_eq!(
+            delta(seed_domain::INDEX_TAG_FINGERPRINT),
+            0x6deb_578e_516d_328d
+        );
+
+        // Never the V2 seed of the same anchor.
+        for domain in [
+            seed_domain::INDEX_CUCKOO_MASTER,
+            seed_domain::CHUNK_CUCKOO_MASTER,
+            seed_domain::INDEX_TAG_FINGERPRINT,
+        ] {
+            assert_ne!(snapshot(domain), derive_snapshot_seed_u64(domain, &anchor));
+            assert_ne!(delta(domain), derive_delta_seed_u64(domain, &delta_anchor));
+        }
     }
 }

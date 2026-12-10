@@ -1,6 +1,6 @@
 use ed25519_dalek::SigningKey;
 use rootbundle::{
-    sign_root_bundle, BuildKind, BuildParamsV2, ChainAnchor, NamedRoot,
+    sign_root_bundle, BuildKind, BuildParamsV2, BuildParamsV3, ChainAnchor, NamedRoot,
     RootBundlePayload, SignedRootBundle,
 };
 
@@ -66,4 +66,56 @@ fn v1_payload_and_signed_bundle_are_byte_stable() {
         .map(|line| hex::decode(line).unwrap().try_into().unwrap())
         .collect();
     assert_eq!(decoded.verify_quorum(&trusted, 2), Ok(2));
+}
+
+/// The DB V3 build-params preimage and hash. Shared with BitcoinPIR:
+/// `vendor/rootbundle`, `pir-db-attest` and the web verifier assert the same
+/// bytes. The DPF and Onion bin counts differ so the two pairs cannot be
+/// swapped unnoticed.
+#[test]
+fn v3_build_params_are_byte_stable_and_bind_the_onion_bins() {
+    let params = BuildParamsV3::current(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572);
+    assert_eq!(
+        hex::encode(params.encode()),
+        "0300500020002000250028000100100027004b000300b4a1080004000200150014040000c000c07cba2800\
+         0150000300063e1000030002002c0015020000c000c07cba200000000d000027001700900050000800\
+         2000000062b90e00d4280000ac960000"
+    );
+    assert_eq!(
+        hex::encode(params.params_hash()),
+        "2ec5767f55baec207f21db23f8e76f5fbcc92989168b177af9aa1f7a9e17669f"
+    );
+    assert_eq!(
+        hex::encode(
+            BuildParamsV3 {
+                onion_entry_size: 7_680,
+                ..params
+            }
+            .params_hash()
+        ),
+        "5e50352b5779faa906655c77560247cab8fb33b914f92c7db41db0cf94f1e759"
+    );
+
+    let mut changed = [params; 6];
+    changed[0].index_bins_per_table += 1;
+    changed[1].chunk_bins_per_table += 1;
+    changed[2].onion_entry_size += 32;
+    changed[3].onion_total_packed_entries += 1;
+    changed[4].onion_index_bins_per_table += 1;
+    changed[5].onion_chunk_bins_per_table += 1;
+    for other in changed {
+        assert_ne!(other.params_hash(), params.params_hash());
+    }
+}
+
+/// The Onion trailer of the V3 preimage keeps the V2 slot order: CHUNK
+/// groups, bucket Merkle arity (8), Merkle hash size, CHUNK Merkle item pad.
+#[test]
+fn v3_build_params_keep_the_v2_onion_trailer_slots() {
+    let v2 = BuildParamsV2::current_snapshot(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572)
+        .encode();
+    let v3 = BuildParamsV3::current(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572).encode();
+    // V3 has two more u16 header fields, so its trailer starts 4 bytes later.
+    assert_eq!(v3[80..88], v2[76..84]);
+    assert_eq!(v3[82..84], 8u16.to_le_bytes());
 }

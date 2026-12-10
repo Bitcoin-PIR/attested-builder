@@ -16,3 +16,16 @@ The seeds used by the golden vector are public test constants. They are not
 builder credentials. Downstream compatibility tests should verify the exact
 payload and signed-bundle hex from this directory before removing any local
 copy of the implementation.
+
+## DB V3 build parameters
+
+`BuildParamsV3` (`src/v3.rs`) is a new, separately versioned encoding with its
+own hash domain, `BPIR_BUILD_PARAMS_V3\0`. It does not change a byte of the V1
+or V2 encodings, so every existing bundle and BuildEvidence stays accepted.
+The V3 seed domain (`SEED_TAG_PREFIX_V2`) is likewise separate from the V1
+one.
+
+The V3 preimage and hash vectors in `tests/golden_vectors.rs` are shared with
+the BitcoinPIR repository (`vendor/rootbundle`, `pir-db-attest` and the web
+verifier assert the same bytes). The V3 seed vectors in `src/lib.rs` equal
+`pir_core::seeds` there. Change them in both repositories together.
