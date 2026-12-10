@@ -30,7 +30,7 @@ The measured UKI only accepts:
 - `MODE=reattest-existing-v2` (proof-migration only; ineligible for
   production TEE-ORAM)
 
-Native V2 forces `ROOTS_ONLY=0`, `STAGE_SERVER_DB=1`, `RUN_ONION_FFI=1`,
+Native V2 forces `ROOTS_ONLY=0`, `STAGE_SERVER_DB=1`,
 `BUILD_EVIDENCE_VERSION=2`. `latest/` is published only after the
 runner sees V2, `evidence_mode=full_build`, and no predecessor hashes.
 
@@ -40,7 +40,7 @@ From those inputs the same run emits every serving backend's bytes:
 | --- | --- | --- |
 | DPF-PIR | `batch_pir_cuckoo.bin`, `chunk_pir_cuckoo.bin`, bucket Merkle | `bucket_super_root` |
 | HarmonyPIR queries | same INDEX/CHUNK + bucket Merkle as DPF | same `bucket_super_root` |
-| OnionPIR | packed entries, cuckoo, Merkle, FFI `onion_shared_ntt.bin` / `onion_index_all.bin` / sibling rows | `onion_super_root` + typed Onion v2 layout |
+| OnionPIR | raw tables: packed entries, INDEX bins, cuckoo, leaf hashes, sibling rows, tree-tops (see [OnionPIR tables](#onionpir-tables)) | `onion_super_root` + typed Onion v2 layout |
 | Direct ORAM | `oram-direct-inputs/utxo_chunks_{index,}_nodust.bin` and `[direct_oram]` in `server-db/MANIFEST.toml` | server-db manifest hash |
 
 Plus the trust sidecars the BitcoinPIR runtime serves verbatim:
@@ -108,7 +108,6 @@ evidence from another.
 | `coremuhash/` | Bitcoin Core MuHash3072 |
 | `utxosnapshot/` | Core v2 `dumptxoutset` parser + MuHash gate |
 | `dbpipeline/` | Deterministic INDEX/CHUNK/Onion/Merkle stages |
-| `onionffi/` | Optional C++ OnionPIR preprocess (`--features ffi`) |
 | `rootbundle/` | Canonical payload + optional Ed25519 wrapper |
 | `builder/` | `pir-attested-builder` CLI |
 | `scripts/build-snapshot-database.sh` | Snapshot orchestration |
@@ -167,70 +166,80 @@ matched the archived SHA-256 manifests. Tests additionally cover legacy,
 snapshot and delta headers, empty inputs, global retry after earlier groups
 were written, and scratch cleanup.
 
-### Onion data NTT resources
+### OnionPIR tables
 
-`onionffi` transforms packed data entries using one reusable, bounded FFI
-server and scatters each batch into the existing coefficient-major output.
-The FFI server holds at most 4096 input entries; `push_batch_entries` controls
-the smaller packing/push batches (default 256, limited by that server tile).
-With the pinned 2048-coefficient/u64 parameters, the FFI table and headered
-batch scratch file are each at most about 64 MiB. Packing buffers and FFI
-working memory are additional. The final table
-is still full-sized, but no second full-sized headered copy is needed.
+The builder writes the raw OnionPIR tables and binds them: packed entries
+(`onion_packed_entries.bin`), INDEX bins (`onion_index_bins.bin`), the cuckoo
+and meta files, the leaf hashes, the Merkle sibling rows
+(`merkle_onion_sib_rows_{index,data}.bin`), tree-tops and roots. It does not
+build the NTT-form tables an OnionPIR server reads
+(`onion_shared_ntt.bin`, `onion_index_all.bin`,
+`merkle_onion_sib_{index,data}.bin`), and it does not link an FHE library.
 
-The batch scratch directory lives beside the output and is removed on normal
-success or error; errors also remove the partial output. Forced termination
-can leave both. Shape-padding slots are explicitly zero: the pinned FFI's
-allocator leaves them uninitialized, while the retained 948454 build contains
-zeros. Empty input retains `params_info(0)`'s default output shape and produces
-a zero-filled file without allocating that table in memory. Each full tile
-writes 32 KiB at a time per coefficient row; storage latency can affect runtime.
+Those tables are a deterministic function of the raw files and of the
+server's FHE parameters. The Onion Merkle root is computed from the raw
+bytes (steps 07 to 09), clients verify every answer against it, and the
+OnionPIR server is not a TEE, so nothing is gained by building them here.
+A serving host derives them with BitcoinPIR's `onion_prepare`, which checks
+its output with real queries and records the hash of every raw input.
 
-Local macOS release comparison on the retained 948454 input (948640 entries,
-default push batch) reduced peak RSS from 14.61 GiB to 80.3 MiB; elapsed time
-was 51.6 seconds before and 111.0 seconds after. The 15544090624-byte output
-matched both the old implementation and retained artifact byte-for-byte,
-including its 96 zero-padding slots per row. Its archival SHA-256 is
-`2f24fbf1c1dd5cd324141fa0c6a36cb5d1d1c739a66e5b2b53f53eae4040d07e`.
+`ONION_ENTRY_SIZE` (default 7680) is the number of bytes in one OnionPIR
+bin. It is a database-format constant bound by the evidence. A server can
+serve the database with any FHE parameter set whose plaintexts hold that
+many bytes; changing other FHE parameters needs no new build.
+`RUN_ONION_FFI=1` is refused.
 
 ### Full-build disk budget
 
-At retained height 948454, the top-level full-build artifacts total
-70,742,253,197 bytes and the Core snapshot is another 9,422,874,286 bytes:
-80.17 GB (74.66 GiB) together, before the OS, build tools, or other generations.
-This assumes same-filesystem hardlinks for `server-db/` and Direct ORAM staging;
-copy fallback needs more space.
+Measured on mainnet height 976083 (snapshot of 9,314,184,426 bytes,
+`ONION_ENTRY_SIZE=7680`, `PRUNE_INTERMEDIATES=1`, evidence V2, no TEE
+quote) on an Apple M2 Ultra with macOS, the output on its internal SSD.
+Output bytes were sampled every 15 seconds, hardlinks counted once; the
+snapshot is a read-only input on another volume and is added in the last
+column.
+
+| Step | Output peak | With the snapshot |
+| --- | ---: | ---: |
+| 01 materialize UTXO set | 11.04 GB | 20.36 GB |
+| 02 UTXO chunks | 19.55 GB | 28.87 GB |
+| 03 INDEX cuckoo | 21.53 GB | 30.84 GB |
+| 04 CHUNK cuckoo | 36.63 GB | 45.95 GB |
+| 05 bucket Merkle | 33.93 GB | 43.24 GB |
+| 06 Onion packing | **41.84 GB** | **51.15 GB** |
+| 07 to 09 Onion cuckoo and Merkle | 30.46 GB | 39.77 GB |
+| 11 root payload | 30.46 GB | 39.77 GB |
+| retained at the end | 28.98 GB | 38.29 GB |
+
+The run took 2,110 seconds, 1,586 of them in step 01, with a peak resident
+set of 3.30 GB. The same snapshot built with 3328-byte bins and the NTT
+step inside the builder (2026-11) took 2,717 seconds, peaked at 69.65 GB
+with the snapshot and retained 68.05 GB. This assumes same-filesystem
+hardlinks for `server-db/` and Direct ORAM staging; copy fallback needs
+more space. OS, tools, filesystem overhead and chain growth need additional
+room.
 
 Set `PRUNE_INTERMEDIATES=1` for a full snapshot build to release reproducible
 files after their last successful consumer. The default is `0` for archival
-builds. Roots-only builds keep their existing cleanup behavior.
+builds, which keeps both files below (12.58 GB at height 976083; not
+measured as a full run). Roots-only builds keep their existing cleanup
+behavior.
 
 | Intermediate | Release point | Rebuild source |
 | --- | --- | --- |
 | `utxo_set.bin` | After Onion packing (step 06) | Core snapshot, checked against MuHash |
 | `onion_index.bin` | After root payload (step 11) | Re-materialized flat UTXOs, same Onion packing parameters |
-| `merkle_onion_sib_rows_{index,data}.bin` | After root payload, if FFI completed | Retained Onion leaf-hash files |
 
-The last three files contribute named hashes to the root payload, so they
-stay through step 11. Their preprocessed serving files and the original
-`onion_packed_entries.bin` / `onion_index_bins.bin` stay available for the final
-v2 content scanner. Direct ORAM inputs and the source snapshot are retained.
+`onion_index.bin` contributes a named hash to the root payload, so it stays
+through step 11. The Merkle sibling rows are part of `server-db/` and are
+not released. Direct ORAM inputs and the source snapshot are retained.
 `pruned-intermediates.tsv` records each released file's name, byte length,
 SHA-256 and last consumer. It is included in the remaining-file manifests
 bound by build evidence. Those manifests describe the smaller file inventory;
 the root payload and serving bytes remain identical to an unpruned build.
 
-At height 948454 this removes 12.784 GB: 11.209 GB early and 1.575 GB after
-the root payload. The retained-file budget including the snapshot becomes
-about **67.38 GB (62.75 GiB)**. The estimated file peak is **68.96 GB (64.22 GiB)**
-before late pruning, accounting for the earlier sorter/group spools and FFI
-scratch. These are byte-budget estimates from the retained generation, not a
-full-pipeline measurement on the 80 GB host; OS/tools, filesystem overhead,
-copy staging and newer chain growth need additional room.
-
 ```bash
 # With the usual SNAPSHOT / EXPECTED_MUHASH / NETWORK_MAGIC / ANCHOR_HEIGHT:
-PRUNE_INTERMEDIATES=1 RUN_ONION_FFI=1 BUILD_EVIDENCE_VERSION=2 \
+PRUNE_INTERMEDIATES=1 BUILD_EVIDENCE_VERSION=2 \
   scripts/build-snapshot-database.sh
 
 # Regenerate into a NEW directory outside OUT, without changing its manifests:
@@ -245,15 +254,16 @@ Rebuilding the Onion index also produces flat UTXOs and packed entries and
 uses the packing sorter's scratch space. At height 948454, allow roughly
 26 GB of additional working space for that reconstruction, beyond the
 retained generation and source snapshot.
-Sibling rows can be regenerated directly from the retained leaf hashes without
-the snapshot. The tool's temporary products are cleaned on normal return/error.
+Outputs of earlier builders released the sibling rows as well; `--kind
+sibling-rows` regenerates them from the retained leaf hashes without the
+snapshot. The tool's temporary products are cleaned on normal return/error.
 
 The lifecycle integration test runs the real regtest pipeline both ways,
 verifies v2 evidence, compares payload and serving bytes, checks failed-stage
 retention, and regenerates the pruned files:
 
 ```bash
-cargo build --locked --release -p pir-attested-builder -p onionffi --features onionffi/ffi
+cargo build --locked --release -p pir-attested-builder
 python3 scripts/test-snapshot-intermediates.py -v
 ```
 

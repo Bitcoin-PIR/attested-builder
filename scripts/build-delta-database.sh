@@ -23,6 +23,10 @@
 #   TEE_IMAGE_MEASUREMENT, EMIT_SEV_SNP_QUOTE.
 #   BUILD_EVIDENCE_VERSION 1 for the legacy/v1-compatible path; 2 for a
 #                     native full-build v2 delta (default 1).
+#   ONION_ENTRY_SIZE defaults to 7680.
+#
+# OnionPIR: as in build-snapshot-database.sh, this script produces and binds
+# the raw Onion tables. The NTT-form tables are derived on the serving host.
 
 set -euo pipefail
 
@@ -30,7 +34,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
 usage() {
-    sed -n '1,33p' "$0" >&2
+    sed -n '1,29p' "$0" >&2
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -60,6 +64,32 @@ hash_one() {
 
 zero_hash() {
     printf '0000000000000000000000000000000000000000000000000000000000000000'
+}
+
+file_bytes() {
+    local path=$1 size
+    [[ "$path" == -* ]] && path="./$path"
+    [[ -f "$path" && ! -L "$path" ]] || fail "not a regular file: $path"
+    size=$(stat -c '%s' "$path" 2>/dev/null || stat -f '%z' "$path" 2>/dev/null || true)
+    [[ "$size" =~ ^[0-9]+$ ]] || fail "could not read byte size of $path"
+    printf '%s\n' "$size"
+}
+
+check_file_bytes_helper() {
+    local dir=$1
+    local probe="$dir/.file-bytes-probe.$$"
+    printf '12345' > "$probe"
+    [[ "$(file_bytes "$probe")" == "5" ]] || {
+        rm -f -- "$probe"
+        fail "file_bytes self-test failed on 5-byte probe"
+    }
+    if command -v truncate >/dev/null 2>&1 && truncate -s 4294967297 "$probe" 2>/dev/null; then
+        [[ "$(file_bytes "$probe")" == "4294967297" ]] || {
+            rm -f -- "$probe"
+            fail "file_bytes self-test failed on 64-bit (>4 GiB) sparse probe"
+        }
+    fi
+    rm -f -- "$probe"
 }
 
 kv() {
@@ -300,6 +330,29 @@ stage_server_db() {
     fi
     mkdir -p "$server_dir"
 
+    local ntt_rel
+    for ntt_rel in \
+        onion_shared_ntt.bin \
+        onion_index_all.bin \
+        merkle_onion_sib_index.bin \
+        merkle_onion_sib_data.bin; do
+        [[ ! -e "$out_dir/$ntt_rel" ]] ||
+            fail "refusing to stage legacy NTT-form Onion artifact in raw server-db layout: $out_dir/$ntt_rel"
+    done
+
+    local raw_onion_files=(
+        onion_chunk_cuckoo.bin
+        onion_data_bin_hashes.bin
+        onion_index_bin_hashes.bin
+        onion_index_bins.bin
+        onion_index_meta.bin
+        onion_packed_entries.bin
+        merkle_onion_root.bin
+        merkle_onion_roots.bin
+        merkle_onion_sib_rows_data.bin
+        merkle_onion_sib_rows_index.bin
+        merkle_onion_tree_tops.bin
+    )
     local fixed_files=(
         delta_anchor.bin
         batch_pir_cuckoo.bin
@@ -307,17 +360,7 @@ stage_server_db() {
         merkle_bucket_root.bin
         merkle_bucket_roots.bin
         merkle_bucket_tree_tops.bin
-        onion_chunk_cuckoo.bin
-        onion_data_bin_hashes.bin
-        onion_index_all.bin
-        onion_index_bin_hashes.bin
-        onion_index_meta.bin
-        onion_shared_ntt.bin
-        merkle_onion_root.bin
-        merkle_onion_roots.bin
-        merkle_onion_sib_data.bin
-        merkle_onion_sib_index.bin
-        merkle_onion_tree_tops.bin
+        "${raw_onion_files[@]}"
     )
 
     local rel
@@ -327,6 +370,9 @@ stage_server_db() {
 
     [[ -f "$server_dir/batch_pir_cuckoo.bin" ]] || fail "server DB missing batch_pir_cuckoo.bin"
     [[ -f "$server_dir/chunk_pir_cuckoo.bin" ]] || fail "server DB missing chunk_pir_cuckoo.bin"
+    for rel in "${raw_onion_files[@]}"; do
+        [[ -f "$server_dir/$rel" ]] || fail "server DB missing required raw Onion file: $rel"
+    done
     write_server_db_manifest "$server_dir"
 }
 
@@ -350,8 +396,8 @@ stage_direct_oram_inputs() {
     } > "$direct_dir/direct-inputs.sha256"
     chmod 0644 "$direct_dir/direct-inputs.sha256"
 
-    index_bytes=$(wc -c < "$direct_dir/utxo_chunks_index_nodust.bin" | tr -d ' ')
-    chunk_bytes=$(wc -c < "$direct_dir/utxo_chunks_nodust.bin" | tr -d ' ')
+    index_bytes=$(file_bytes "$direct_dir/utxo_chunks_index_nodust.bin")
+    chunk_bytes=$(file_bytes "$direct_dir/utxo_chunks_nodust.bin")
     ((index_bytes > 0 && index_bytes % 25 == 0)) || fail "Direct ORAM index must contain 25-byte records"
     ((chunk_bytes > 0 && chunk_bytes % 40 == 0)) || fail "Direct ORAM chunk must contain 40-byte records"
     index_records=$((index_bytes / 25))
@@ -408,6 +454,12 @@ diff_manifest_if_requested() {
     printf '%s_manifest_matches=%s\n' "$label" "$expected" | tee -a "$SUMMARY"
 }
 
+if [[ "${1:-}" == "file-bytes" ]]; then
+    [[ $# -eq 2 ]] || fail "usage: $0 file-bytes <path>"
+    file_bytes "$2"
+    exit 0
+fi
+
 require_env FROM_SNAPSHOT
 require_env FROM_EXPECTED_MUHASH
 require_env FROM_ANCHOR_HEIGHT
@@ -426,17 +478,18 @@ require_env NETWORK_MAGIC
 ((FROM_ANCHOR_HEIGHT < TO_ANCHOR_HEIGHT)) || fail "FROM_ANCHOR_HEIGHT must be < TO_ANCHOR_HEIGHT"
 
 CORE_VERSION=${CORE_VERSION:-unknown}
-ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-3328}
+ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-7680}
 ISSUED_AT=${ISSUED_AT:-0}
 RELEASE=${RELEASE:-1}
 SKIP_CARGO_BUILD=${SKIP_CARGO_BUILD:-0}
 WRITE_RECEIPT=${WRITE_RECEIPT:-auto}
 ROOTS_ONLY=${ROOTS_ONLY:-1}
-RUN_ONION_FFI=${RUN_ONION_FFI:-0}
 STAGE_SERVER_DB=${STAGE_SERVER_DB:-1}
+if is_truthy "${RUN_ONION_FFI:-0}"; then
+    fail "RUN_ONION_FFI is gone: the NTT tables are derived on the serving host, not built here"
+fi
 if is_truthy "$ROOTS_ONLY"; then
     STAGE_SERVER_DB=0
-    RUN_ONION_FFI=0
 fi
 WRITE_BUILD_EVIDENCE=${WRITE_BUILD_EVIDENCE:-1}
 BUILD_EVIDENCE_VERSION=${BUILD_EVIDENCE_VERSION:-1}
@@ -454,9 +507,6 @@ SERVER_DB_DIR=${SERVER_DB_DIR:-"$OUT_DIR/server-db"}
 if [[ "$BUILD_EVIDENCE_VERSION" == "2" ]] && is_truthy "$ROOTS_ONLY"; then
     fail "BUILD_EVIDENCE_VERSION=2 requires a full delta build, not ROOTS_ONLY=1"
 fi
-if [[ "$BUILD_EVIDENCE_VERSION" == "2" ]] && ! is_truthy "$RUN_ONION_FFI"; then
-    fail "BUILD_EVIDENCE_VERSION=2 requires RUN_ONION_FFI=1 for the final scanner-verified server layout"
-fi
 DIRECT_ORAM_INDEX_SLOTS_PER_BIN=${DIRECT_ORAM_INDEX_SLOTS_PER_BIN:-4}
 DIRECT_ORAM_INDEX_HASH_FNS=${DIRECT_ORAM_INDEX_HASH_FNS:-2}
 DIRECT_ORAM_INDEX_LOAD_FACTOR_PPB=${DIRECT_ORAM_INDEX_LOAD_FACTOR_PPB:-950000000}
@@ -469,6 +519,7 @@ DIRECT_ORAM_INDEX_SEED=${DIRECT_ORAM_INDEX_SEED:-8030603977422561841}
 ensure_empty_or_absent_dir "$OUT_DIR"
 LOG_DIR="$OUT_DIR/logs"
 mkdir -p "$LOG_DIR"
+check_file_bytes_helper "$LOG_DIR"
 SUMMARY="$OUT_DIR/build-summary.txt"
 ENV_FILE="$OUT_DIR/build.env"
 
@@ -485,7 +536,6 @@ ENV_FILE="$OUT_DIR/build.env"
     printf 'onion_entry_size=%s\n' "$ONION_ENTRY_SIZE"
     printf 'issued_at=%s\n' "$ISSUED_AT"
     printf 'roots_only=%s\n' "$ROOTS_ONLY"
-    printf 'run_onion_ffi=%s\n' "$RUN_ONION_FFI"
     printf 'build_evidence_version=%s\n' "$BUILD_EVIDENCE_VERSION"
     printf 'builder_git_commit=%s\n' "$BUILDER_GIT_COMMIT"
     printf 'tee_platform=%s\n' "$TEE_PLATFORM"
@@ -508,22 +558,6 @@ else
 fi
 [[ -x "$BIN" ]] || fail "pir-attested-builder binary is not executable: $BIN"
 printf 'builder_bin=%s\n' "$BIN" | tee -a "$SUMMARY"
-
-if is_truthy "$RUN_ONION_FFI"; then
-    if ! is_truthy "$SKIP_CARGO_BUILD"; then
-        if is_truthy "$RELEASE"; then
-            cargo build -q --release -p onionffi --features ffi
-            ONIONFFI_BIN=${ONIONFFI_BIN:-"$REPO_ROOT/target/release/onionffi"}
-        else
-            cargo build -q -p onionffi --features ffi
-            ONIONFFI_BIN=${ONIONFFI_BIN:-"$REPO_ROOT/target/debug/onionffi"}
-        fi
-    else
-        require_env ONIONFFI_BIN
-    fi
-    [[ -x "$ONIONFFI_BIN" ]] || fail "onionffi binary is not executable: $ONIONFFI_BIN"
-    printf 'onionffi_bin=%s\n' "$ONIONFFI_BIN" | tee -a "$SUMMARY"
-fi
 
 run_step 01-materialize-from-utxo-set \
     "$BIN" materialize-utxo-set \
@@ -550,13 +584,13 @@ run_step 03-write-delta-anchor \
 {
     printf 'from_snapshot=%s\n' "$FROM_SNAPSHOT"
     printf 'from_snapshot_sha256=%s\n' "$(hash_one "$FROM_SNAPSHOT")"
-    printf 'from_snapshot_bytes=%s\n' "$(wc -c < "$FROM_SNAPSHOT" | tr -d ' ')"
+    printf 'from_snapshot_bytes=%s\n' "$(file_bytes "$FROM_SNAPSHOT")"
     printf 'from_muhash=%s\n' "$FROM_EXPECTED_MUHASH"
     printf 'from_anchor_height=%s\n' "$FROM_ANCHOR_HEIGHT"
     printf 'from_anchor_hash=%s\n' "$(kv "$LOG_DIR/01-materialize-from-utxo-set.out" base_hash)"
     printf 'to_snapshot=%s\n' "$TO_SNAPSHOT"
     printf 'to_snapshot_sha256=%s\n' "$(hash_one "$TO_SNAPSHOT")"
-    printf 'to_snapshot_bytes=%s\n' "$(wc -c < "$TO_SNAPSHOT" | tr -d ' ')"
+    printf 'to_snapshot_bytes=%s\n' "$(file_bytes "$TO_SNAPSHOT")"
     printf 'to_muhash=%s\n' "$TO_EXPECTED_MUHASH"
     printf 'to_anchor_height=%s\n' "$TO_ANCHOR_HEIGHT"
     printf 'to_anchor_hash=%s\n' "$(kv "$LOG_DIR/02-materialize-to-utxo-set.out" base_hash)"
@@ -647,11 +681,6 @@ if is_truthy "$ROOTS_ONLY"; then
     onion_merkle_args+=(--root-only)
 fi
 run_step 12-build-onion-merkle "${onion_merkle_args[@]}"
-
-if is_truthy "$RUN_ONION_FFI"; then
-    run_step 12b-onionffi-preprocess-all \
-        "$ONIONFFI_BIN" preprocess-all "$OUT_DIR" 256
-fi
 
 remove_roots_only_files \
     "$OUT_DIR/delta_grouped.bin" \

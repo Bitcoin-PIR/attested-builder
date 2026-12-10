@@ -30,4 +30,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install busybox-static for initrd stat parity test
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static
       - run: cargo test --locked --workspace --all-targets
+      - name: Regtest E2E pipeline (default 7680 and historical 3328)
+        run: |
+          bash scripts/local-regtest-e2e.sh
+          ONION_ENTRY_SIZE=3328 bash scripts/local-regtest-e2e.sh
+      - name: Snapshot pruning, rebuild, staging, and >4 GiB BusyBox stat tests
+        run: BIN="$PWD/target/debug/pir-attested-builder" python3 scripts/test-snapshot-intermediates.py

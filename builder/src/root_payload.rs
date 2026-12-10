@@ -323,7 +323,7 @@ pub fn build_root_bundle_payload_v2(
         let onion_entry_size = parse_u32_arg(onion_entry_size, "onion-entry-size")?;
         let issued_at = parse_i64_arg(issued_at, "issued-at-unix")?;
         let out_dir = Path::new(out_dir);
-        let layout = dbpipeline::inspect_existing_onion_layout_v2(out_dir)
+        let layout = dbpipeline::inspect_full_build_onion_layout_v2(out_dir)
             .map_err(|e| format!("final Onion layout check failed: {e}"))?;
         if layout.entry_size != onion_entry_size {
             return Err(format!(
@@ -487,7 +487,7 @@ pub fn build_delta_root_bundle_payload_v2(
         let onion_entry_size = parse_u32_arg(onion_entry_size, "onion-entry-size")?;
         let issued_at = parse_i64_arg(issued_at, "issued-at-unix")?;
         let out_dir = Path::new(out_dir);
-        let layout = dbpipeline::inspect_existing_onion_layout_v2(out_dir)
+        let layout = dbpipeline::inspect_full_build_onion_layout_v2(out_dir)
             .map_err(|e| format!("final Onion layout check failed: {e}"))?;
         if layout.entry_size != onion_entry_size {
             return Err(format!(

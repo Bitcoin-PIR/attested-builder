@@ -7,7 +7,6 @@ members = [
     "builder",
     "coremuhash",
     "dbpipeline",
-    "onionffi",
     "rootbundle",
     "utxosnapshot",
 ]

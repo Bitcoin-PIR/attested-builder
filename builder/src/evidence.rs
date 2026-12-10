@@ -444,7 +444,7 @@ fn write_full_build_evidence_v2(
             ));
         }
 
-        let layout = dbpipeline::inspect_existing_onion_layout_v2(out_dir)
+        let layout = dbpipeline::inspect_full_build_onion_layout_v2(out_dir)
             .map_err(|e| format!("final Onion layout check failed: {e}"))?;
         let layout_fields = BuildEvidence {
             version: EVIDENCE_VERSION_V2,

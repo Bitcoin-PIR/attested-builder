@@ -84,7 +84,7 @@ pub const ONION_INDEX_ALL_FILENAME: &str = "onion_index_all.bin";
 pub const ONION_MERKLE_SIB_INDEX_FILENAME: &str = "merkle_onion_sib_index.bin";
 pub const ONION_MERKLE_SIB_DATA_FILENAME: &str = "merkle_onion_sib_data.bin";
 pub const ONION_INDEX_RECORD_SIZE: usize = 20 + 4 + 2 + 1;
-pub const DEFAULT_ONION_ENTRY_SIZE: usize = 3_328;
+pub const DEFAULT_ONION_ENTRY_SIZE: usize = 7_680;
 pub const ONION_WHALE_FLAG: u8 = 0x40;
 pub const ONION_INDEX_SLOT_SIZE: usize = 8 + 4 + 2 + 1;
 pub const ONION_INDEX_CUCKOO_HASHES: usize = 2;
@@ -2111,6 +2111,137 @@ fn build_onion_merkle_inner(
         data_sibling_rows_file_bytes,
         super_root,
     })
+}
+
+/// Strictly verify a freshly built raw-only OnionPIR v2 directory.
+///
+/// Unlike [`inspect_existing_onion_layout_v2`] (which remains lenient for
+/// `attest-existing-layout` on historical NTT-only or compact-witness
+/// directories), a native v2 full build must contain all raw Onion tables and
+/// raw sibling-row files, must contain no pre-derived NTT files, and its
+/// sibling-row payloads must byte-match the root-authenticated leaf hashes.
+pub fn inspect_full_build_onion_layout_v2(
+    dir: impl AsRef<Path>,
+) -> Result<ExistingOnionLayoutV2, PipelineError> {
+    let dir = dir.as_ref();
+    let invalid = |message: String| PipelineError::InvalidExistingOnionLayout(message);
+
+    for ntt_name in [
+        ONION_SHARED_NTT_FILENAME,
+        ONION_INDEX_ALL_FILENAME,
+        ONION_MERKLE_SIB_INDEX_FILENAME,
+        ONION_MERKLE_SIB_DATA_FILENAME,
+    ] {
+        let path = dir.join(ntt_name);
+        if path.exists() {
+            return Err(invalid(format!(
+                "unexpected NTT-form Onion artifact in raw full-build output: {}",
+                path.display()
+            )));
+        }
+    }
+    for raw_name in [
+        ONION_PACKED_ENTRIES_FILENAME,
+        ONION_INDEX_BINS_FILENAME,
+        ONION_MERKLE_SIB_ROWS_INDEX_FILENAME,
+        ONION_MERKLE_SIB_ROWS_DATA_FILENAME,
+    ] {
+        let path = dir.join(raw_name);
+        if !path.is_file() {
+            return Err(invalid(format!(
+                "missing required raw Onion artifact in full-build output: {}",
+                path.display()
+            )));
+        }
+    }
+
+    let layout = inspect_existing_onion_layout_v2(dir)?;
+    let arity = layout.entry_size as usize / MERKLE_HASH_SIZE;
+    verify_raw_onion_sibling_rows_contents(
+        &dir.join(ONION_MERKLE_SIB_ROWS_INDEX_FILENAME),
+        &dir.join(ONION_INDEX_BIN_HASHES_FILENAME),
+        ONION_MERKLE_SIB_ROWS_INDEX_MAGIC,
+        INDEX_K,
+        layout.index_bins_per_table as usize,
+        arity,
+    )?;
+    verify_raw_onion_sibling_rows_contents(
+        &dir.join(ONION_MERKLE_SIB_ROWS_DATA_FILENAME),
+        &dir.join(ONION_DATA_BIN_HASHES_FILENAME),
+        ONION_MERKLE_SIB_ROWS_DATA_MAGIC,
+        CHUNK_K,
+        layout.chunk_bins_per_table as usize,
+        arity,
+    )?;
+    Ok(layout)
+}
+
+fn verify_raw_onion_sibling_rows_contents(
+    sib_path: &Path,
+    hashes_path: &Path,
+    expected_magic: u64,
+    expected_k: usize,
+    bins_per_table: usize,
+    arity: usize,
+) -> Result<(), PipelineError> {
+    let invalid = |message: String| PipelineError::InvalidExistingOnionLayout(message);
+    let bin_hashes = read_onion_bin_hashes(hashes_path)?;
+    if bin_hashes.k != expected_k || bin_hashes.bins_per_table != bins_per_table {
+        return Err(invalid(format!(
+            "bin-hash geometry mismatch in {}",
+            hashes_path.display()
+        )));
+    }
+    let expected_rows = if bins_per_table <= 1 {
+        0usize
+    } else {
+        bins_per_table.div_ceil(arity)
+    };
+    let row_bytes = arity * MERKLE_HASH_SIZE;
+    let bytes = std::fs::read(sib_path)?;
+    if bytes.len() < ONION_MERKLE_SIB_ROWS_HEADER_SIZE {
+        return Err(invalid(format!("{} is truncated", sib_path.display())));
+    }
+    let magic = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let k = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let file_arity = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let rows = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let file_row_bytes = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let expected_len = ONION_MERKLE_SIB_ROWS_HEADER_SIZE + expected_k * expected_rows * row_bytes;
+    if magic != expected_magic
+        || k != expected_k
+        || file_arity != arity
+        || rows != expected_rows
+        || file_row_bytes != row_bytes
+        || bytes.len() != expected_len
+    {
+        return Err(invalid(format!(
+            "sibling-rows header or length mismatch in {}",
+            sib_path.display()
+        )));
+    }
+    let mut pos = ONION_MERKLE_SIB_ROWS_HEADER_SIZE;
+    for group in 0..expected_k {
+        let leaves = &bin_hashes.hashes[group * bins_per_table..(group + 1) * bins_per_table];
+        for r in 0..expected_rows {
+            for c in 0..arity {
+                let leaf_idx = r * arity + c;
+                let want: &[u8] = if leaf_idx < bins_per_table {
+                    &leaves[leaf_idx]
+                } else {
+                    &ZERO_HASH
+                };
+                if &bytes[pos..pos + MERKLE_HASH_SIZE] != want {
+                    return Err(invalid(format!(
+                        "sibling-row payload mismatch in {} at group {group}, row {r}, col {c}",
+                        sib_path.display()
+                    )));
+                }
+                pos += MERKLE_HASH_SIZE;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verify a completed OnionPIR directory and recover the three v2-only query
@@ -4386,7 +4517,25 @@ mod tests {
             );
         }
 
-        let onion_options = OnionPackOptions::default();
+        // The Onion goldens below are for 3328-byte entries, where this fixture
+        // fills three of them. One default 7680-byte entry holds all of it.
+        let entry_size = 3_328;
+        let onion_options = OnionPackOptions {
+            entry_size,
+            ..Default::default()
+        };
+        let onion_data_options = OnionDataCuckooOptions {
+            entry_size,
+            ..Default::default()
+        };
+        let onion_index_options = OnionIndexCuckooOptions {
+            entry_size,
+            ..Default::default()
+        };
+        let onion_merkle_options = OnionMerkleOptions {
+            entry_size,
+            ..Default::default()
+        };
         let onion_report1 = build_onion_pack(&flat, &out1, &onion_options).expect("build onion 1");
         let onion_report2 = build_onion_pack(&flat, &out2, &onion_options).expect("build onion 2");
         let expected_onion = OnionPackReport {
@@ -4415,13 +4564,13 @@ mod tests {
         let onion_data_report1 = build_onion_data_cuckoo(
             out1.join(ONION_PACKED_ENTRIES_FILENAME),
             &out1,
-            &OnionDataCuckooOptions::default(),
+            &onion_data_options,
         )
         .expect("build onion data cuckoo 1");
         let onion_data_report2 = build_onion_data_cuckoo(
             out2.join(ONION_PACKED_ENTRIES_FILENAME),
             &out2,
-            &OnionDataCuckooOptions::default(),
+            &onion_data_options,
         )
         .expect("build onion data cuckoo 2");
         let expected_onion_data = OnionDataCuckooBuildReport {
@@ -4456,7 +4605,7 @@ mod tests {
         let onion_data_anchor_options = OnionDataCuckooOptions {
             master_seed: 0x875a_2299_804a_46fc,
             snapshot_anchor: Some(regtest_anchor),
-            ..Default::default()
+            ..onion_data_options
         };
         let onion_data_anchor_report1 = build_onion_data_cuckoo(
             out1.join(ONION_PACKED_ENTRIES_FILENAME),
@@ -4495,18 +4644,12 @@ mod tests {
             &regtest_anchor
         );
 
-        let onion_index_report1 = build_onion_index_cuckoo(
-            out1.join(ONION_INDEX_FILENAME),
-            &out1,
-            &OnionIndexCuckooOptions::default(),
-        )
-        .expect("build onion index cuckoo 1");
-        let onion_index_report2 = build_onion_index_cuckoo(
-            out2.join(ONION_INDEX_FILENAME),
-            &out2,
-            &OnionIndexCuckooOptions::default(),
-        )
-        .expect("build onion index cuckoo 2");
+        let onion_index_report1 =
+            build_onion_index_cuckoo(out1.join(ONION_INDEX_FILENAME), &out1, &onion_index_options)
+                .expect("build onion index cuckoo 1");
+        let onion_index_report2 =
+            build_onion_index_cuckoo(out2.join(ONION_INDEX_FILENAME), &out2, &onion_index_options)
+                .expect("build onion index cuckoo 2");
         let expected_onion_index = OnionIndexCuckooBuildReport {
             index_entries: 9,
             non_whale_entries: 9,
@@ -4550,7 +4693,7 @@ mod tests {
             master_seed: 0xf5c3_6b45_6159_d686,
             tag_seed: 0x0c65_b3f4_e239_2919,
             snapshot_anchor: Some(regtest_anchor),
-            ..Default::default()
+            ..onion_index_options
         };
         let onion_index_anchor_report1 = build_onion_index_cuckoo(
             out1.join(ONION_INDEX_FILENAME),
@@ -4597,14 +4740,14 @@ mod tests {
             out1.join(ONION_INDEX_BIN_HASHES_FILENAME),
             out1.join(ONION_DATA_BIN_HASHES_FILENAME),
             &out1,
-            &OnionMerkleOptions::default(),
+            &onion_merkle_options,
         )
         .expect("build onion merkle 1");
         let onion_merkle_report2 = build_onion_merkle(
             out2.join(ONION_INDEX_BIN_HASHES_FILENAME),
             out2.join(ONION_DATA_BIN_HASHES_FILENAME),
             &out2,
-            &OnionMerkleOptions::default(),
+            &onion_merkle_options,
         )
         .expect("build onion merkle 2");
         let expected_onion_merkle = OnionMerkleBuildReport {
@@ -4646,14 +4789,14 @@ mod tests {
             onion_index_anchor1.join(ONION_INDEX_BIN_HASHES_FILENAME),
             onion_data_anchor1.join(ONION_DATA_BIN_HASHES_FILENAME),
             &onion_merkle_anchor1,
-            &OnionMerkleOptions::default(),
+            &onion_merkle_options,
         )
         .expect("build anchored onion merkle 1");
         let onion_merkle_anchor_report2 = build_onion_merkle(
             onion_index_anchor2.join(ONION_INDEX_BIN_HASHES_FILENAME),
             onion_data_anchor2.join(ONION_DATA_BIN_HASHES_FILENAME),
             &onion_merkle_anchor2,
-            &OnionMerkleOptions::default(),
+            &onion_merkle_options,
         )
         .expect("build anchored onion merkle 2");
         let expected_onion_merkle_anchor = OnionMerkleBuildReport {
@@ -4671,7 +4814,7 @@ mod tests {
             &onion_merkle_root_only,
             &OnionMerkleOptions {
                 root_only: true,
-                ..Default::default()
+                ..onion_merkle_options
             },
         )
         .expect("build anchored onion merkle root-only");
@@ -5161,6 +5304,104 @@ mod tests {
         }
         let compact_layout = inspect_existing_onion_layout_v2(&dir).unwrap();
         assert_eq!(compact_layout, layout);
+        // The strict full-build scanner must reject a compact witness lacking
+        // the raw tables.
+        assert!(inspect_full_build_onion_layout_v2(&dir)
+            .unwrap_err()
+            .to_string()
+            .contains("missing required raw Onion artifact"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn default_7680_multi_entry_and_strict_full_build_scanner() {
+        let dir = fresh_temp_dir("default-7680-strict");
+        let flat = dir.join("utxo_set.bin");
+        // 14,000 lexicographically sorted distinct script hashes at 7680 B/bin:
+        // spans ~78 packed entries and >=2 index bins/group (512 slots/bin).
+        let entries: Vec<_> = (0u32..14_000)
+            .map(|i| {
+                let mut sh = [0u8; SCRIPT_HASH_SIZE];
+                sh[..4].copy_from_slice(&i.to_be_bytes());
+                let mut txid = [0xa5u8; TXID_SIZE];
+                txid[..4].copy_from_slice(&i.to_le_bytes());
+                (sh, txid, 0u32, 10_000u64, 100u32)
+            })
+            .collect();
+        write_flat_entries(&flat, &entries);
+
+        let out = dir.join("out");
+        let pack = build_onion_pack(&flat, &out, &OnionPackOptions::default()).unwrap();
+        assert_eq!(OnionPackOptions::default().entry_size, DEFAULT_ONION_ENTRY_SIZE);
+        assert!(pack.onion_entries >= 50, "expected multi-entry pack, got {}", pack.onion_entries);
+
+        let data_cuckoo = build_onion_data_cuckoo(
+            out.join(ONION_PACKED_ENTRIES_FILENAME),
+            &out,
+            &OnionDataCuckooOptions::default(),
+        )
+        .unwrap();
+        let index_cuckoo = build_onion_index_cuckoo(
+            out.join(ONION_INDEX_FILENAME),
+            &out,
+            &OnionIndexCuckooOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            index_cuckoo.bins_per_table >= 2,
+            "expected multi-leaf index trees at 7680, got {}",
+            index_cuckoo.bins_per_table
+        );
+        let merkle = build_onion_merkle(
+            out.join(ONION_INDEX_BIN_HASHES_FILENAME),
+            out.join(ONION_DATA_BIN_HASHES_FILENAME),
+            &out,
+            &OnionMerkleOptions::default(),
+        )
+        .unwrap();
+        assert!(merkle.index_sibling_rows_per_group >= 1);
+        assert!(merkle.data_sibling_rows_per_group >= 1);
+
+        let layout = inspect_full_build_onion_layout_v2(&out).unwrap();
+        assert_eq!(layout.entry_size, DEFAULT_ONION_ENTRY_SIZE as u32);
+        assert_eq!(layout.total_packed_entries, pack.onion_entries as u32);
+        assert_eq!(layout.index_bins_per_table, index_cuckoo.bins_per_table as u32);
+        assert_eq!(layout.chunk_bins_per_table, data_cuckoo.bins_per_table as u32);
+
+        // Tampering a packed entry must fail leaf verification.
+        let packed_path = out.join(ONION_PACKED_ENTRIES_FILENAME);
+        let mut packed = std::fs::read(&packed_path).unwrap();
+        packed[0] ^= 0x01;
+        std::fs::write(&packed_path, &packed).unwrap();
+        assert!(inspect_full_build_onion_layout_v2(&out)
+            .unwrap_err()
+            .to_string()
+            .contains("chunk leaf hash mismatch"));
+        packed[0] ^= 0x01;
+        std::fs::write(&packed_path, &packed).unwrap();
+
+        // Tampering a raw sibling-row byte must fail the strict content check.
+        let sib_path = out.join(ONION_MERKLE_SIB_ROWS_INDEX_FILENAME);
+        let mut sib = std::fs::read(&sib_path).unwrap();
+        sib[ONION_MERKLE_SIB_ROWS_HEADER_SIZE] ^= 0x80;
+        std::fs::write(&sib_path, &sib).unwrap();
+        assert!(inspect_full_build_onion_layout_v2(&out)
+            .unwrap_err()
+            .to_string()
+            .contains("sibling-row payload mismatch"));
+        sib[ONION_MERKLE_SIB_ROWS_HEADER_SIZE] ^= 0x80;
+        std::fs::write(&sib_path, &sib).unwrap();
+
+        // Any unexpected NTT-form file must fail the strict full-build check.
+        let ntt_path = out.join(ONION_SHARED_NTT_FILENAME);
+        std::fs::write(&ntt_path, b"unexpected").unwrap();
+        assert!(inspect_full_build_onion_layout_v2(&out)
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected NTT-form Onion artifact"));
+        std::fs::remove_file(&ntt_path).unwrap();
+        assert_eq!(inspect_full_build_onion_layout_v2(&out).unwrap(), layout);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
