@@ -179,6 +179,50 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
         self.assertIn("RUN_ONION_FFI is gone", (self.work / "ffi.log").read_text())
         self.assertFalse(output.exists())
 
+    def test_file_bytes_handles_64bit_sparse_file_and_busybox_stat(self):
+        big = self.work / "sparse-4gib-plus-1.bin"
+        want = (1 << 32) + 1
+        with big.open("wb") as handle:
+            os.truncate(handle.fileno(), want)
+        self.assertEqual(big.stat().st_size, want)
+
+        envs = [("default", os.environ.copy())]
+        busybox = shutil.which("busybox") or ("/usr/bin/busybox" if Path("/usr/bin/busybox").is_file() else None)
+        if busybox:
+            bb_dir = self.work / "busybox-bin"
+            bb_dir.mkdir()
+            os.symlink(busybox, bb_dir / "stat")
+            bb_env = os.environ.copy()
+            bb_env["PATH"] = f"{bb_dir}:{bb_env.get('PATH', '')}"
+            envs.append(("busybox-stat", bb_env))
+
+        for label, env in envs:
+            for script in ("build-snapshot-database.sh", "build-delta-database.sh"):
+                out = subprocess.check_output(
+                    ["bash", str(REPO / "scripts" / script), "file-bytes", str(big)],
+                    env=env,
+                    text=True,
+                ).strip()
+                self.assertEqual(out, str(want), f"{script} ({label})")
+
+    def test_stage_server_db_refuses_legacy_ntt_or_missing_raw_files(self):
+        keep = self.build("stage-src", False)
+        # Legacy NTT file present -> stage-server-db must fail closed.
+        (keep / "onion_shared_ntt.bin").write_bytes(b"legacy")
+        self.run_command(
+            ["bash", REPO / "scripts/build-snapshot-database.sh", "stage-server-db", keep, self.work / "staged-ntt"],
+            "stage-refuse-ntt",
+            success=False,
+        )
+        (keep / "onion_shared_ntt.bin").unlink()
+        # Missing required raw Onion file -> stage-server-db must fail closed.
+        (keep / "onion_packed_entries.bin").unlink()
+        self.run_command(
+            ["bash", REPO / "scripts/build-snapshot-database.sh", "stage-server-db", keep, self.work / "staged-missing"],
+            "stage-refuse-missing",
+            success=False,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

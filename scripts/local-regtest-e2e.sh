@@ -483,6 +483,23 @@ run_builder verify-build-evidence \
     --expected-anchor-hash "$DELTA_TO_ANCHOR_HASH" \
     > "$LOG_DIR/full-build-v2-delta.verify-evidence.out"
 
+    if FROM_SNAPSHOT="$FIXTURE" \
+    FROM_EXPECTED_MUHASH="$EXPECTED_MUHASH" \
+    FROM_ANCHOR_HEIGHT="$ANCHOR_HEIGHT" \
+    TO_SNAPSHOT="$DELTA_TO_SNAPSHOT" \
+    TO_EXPECTED_MUHASH="$DELTA_TO_MUHASH" \
+    TO_ANCHOR_HEIGHT="$((ANCHOR_HEIGHT + 1))" \
+    NETWORK_MAGIC="$NETWORK_MAGIC" \
+    OUT_DIR="$WORK/rejected-delta-onion-ffi" \
+    BIN="$BIN" \
+    SKIP_CARGO_BUILD=1 \
+    RUN_ONION_FFI=1 \
+    "$REPO_ROOT/scripts/build-delta-database.sh" > "$LOG_DIR/rejected-delta-onion-ffi.out" 2>&1; then
+    printf 'error: delta RUN_ONION_FFI=1 must be refused\n' >&2
+    exit 1
+fi
+grep -q 'RUN_ONION_FFI is gone' "$LOG_DIR/rejected-delta-onion-ffi.out"
+
 if FROM_SNAPSHOT="$FIXTURE" \
     FROM_EXPECTED_MUHASH="$EXPECTED_MUHASH" \
     FROM_ANCHOR_HEIGHT="$ANCHOR_HEIGHT" \

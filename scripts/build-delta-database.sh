@@ -66,6 +66,32 @@ zero_hash() {
     printf '0000000000000000000000000000000000000000000000000000000000000000'
 }
 
+file_bytes() {
+    local path=$1 size
+    [[ "$path" == -* ]] && path="./$path"
+    [[ -f "$path" && ! -L "$path" ]] || fail "not a regular file: $path"
+    size=$(stat -c '%s' "$path" 2>/dev/null || stat -f '%z' "$path" 2>/dev/null || true)
+    [[ "$size" =~ ^[0-9]+$ ]] || fail "could not read byte size of $path"
+    printf '%s\n' "$size"
+}
+
+check_file_bytes_helper() {
+    local dir=$1
+    local probe="$dir/.file-bytes-probe.$$"
+    printf '12345' > "$probe"
+    [[ "$(file_bytes "$probe")" == "5" ]] || {
+        rm -f -- "$probe"
+        fail "file_bytes self-test failed on 5-byte probe"
+    }
+    if command -v truncate >/dev/null 2>&1 && truncate -s 4294967297 "$probe" 2>/dev/null; then
+        [[ "$(file_bytes "$probe")" == "4294967297" ]] || {
+            rm -f -- "$probe"
+            fail "file_bytes self-test failed on 64-bit (>4 GiB) sparse probe"
+        }
+    fi
+    rm -f -- "$probe"
+}
+
 kv() {
     local file=$1
     local key=$2
@@ -304,13 +330,17 @@ stage_server_db() {
     fi
     mkdir -p "$server_dir"
 
-    local fixed_files=(
-        delta_anchor.bin
-        batch_pir_cuckoo.bin
-        chunk_pir_cuckoo.bin
-        merkle_bucket_root.bin
-        merkle_bucket_roots.bin
-        merkle_bucket_tree_tops.bin
+    local ntt_rel
+    for ntt_rel in \
+        onion_shared_ntt.bin \
+        onion_index_all.bin \
+        merkle_onion_sib_index.bin \
+        merkle_onion_sib_data.bin; do
+        [[ ! -e "$out_dir/$ntt_rel" ]] ||
+            fail "refusing to stage legacy NTT-form Onion artifact in raw server-db layout: $out_dir/$ntt_rel"
+    done
+
+    local raw_onion_files=(
         onion_chunk_cuckoo.bin
         onion_data_bin_hashes.bin
         onion_index_bin_hashes.bin
@@ -323,6 +353,15 @@ stage_server_db() {
         merkle_onion_sib_rows_index.bin
         merkle_onion_tree_tops.bin
     )
+    local fixed_files=(
+        delta_anchor.bin
+        batch_pir_cuckoo.bin
+        chunk_pir_cuckoo.bin
+        merkle_bucket_root.bin
+        merkle_bucket_roots.bin
+        merkle_bucket_tree_tops.bin
+        "${raw_onion_files[@]}"
+    )
 
     local rel
     for rel in "${fixed_files[@]}"; do
@@ -331,6 +370,9 @@ stage_server_db() {
 
     [[ -f "$server_dir/batch_pir_cuckoo.bin" ]] || fail "server DB missing batch_pir_cuckoo.bin"
     [[ -f "$server_dir/chunk_pir_cuckoo.bin" ]] || fail "server DB missing chunk_pir_cuckoo.bin"
+    for rel in "${raw_onion_files[@]}"; do
+        [[ -f "$server_dir/$rel" ]] || fail "server DB missing required raw Onion file: $rel"
+    done
     write_server_db_manifest "$server_dir"
 }
 
@@ -354,8 +396,8 @@ stage_direct_oram_inputs() {
     } > "$direct_dir/direct-inputs.sha256"
     chmod 0644 "$direct_dir/direct-inputs.sha256"
 
-    index_bytes=$(wc -c < "$direct_dir/utxo_chunks_index_nodust.bin" | tr -d ' ')
-    chunk_bytes=$(wc -c < "$direct_dir/utxo_chunks_nodust.bin" | tr -d ' ')
+    index_bytes=$(file_bytes "$direct_dir/utxo_chunks_index_nodust.bin")
+    chunk_bytes=$(file_bytes "$direct_dir/utxo_chunks_nodust.bin")
     ((index_bytes > 0 && index_bytes % 25 == 0)) || fail "Direct ORAM index must contain 25-byte records"
     ((chunk_bytes > 0 && chunk_bytes % 40 == 0)) || fail "Direct ORAM chunk must contain 40-byte records"
     index_records=$((index_bytes / 25))
@@ -411,6 +453,12 @@ diff_manifest_if_requested() {
     fi
     printf '%s_manifest_matches=%s\n' "$label" "$expected" | tee -a "$SUMMARY"
 }
+
+if [[ "${1:-}" == "file-bytes" ]]; then
+    [[ $# -eq 2 ]] || fail "usage: $0 file-bytes <path>"
+    file_bytes "$2"
+    exit 0
+fi
 
 require_env FROM_SNAPSHOT
 require_env FROM_EXPECTED_MUHASH
@@ -471,6 +519,7 @@ DIRECT_ORAM_INDEX_SEED=${DIRECT_ORAM_INDEX_SEED:-8030603977422561841}
 ensure_empty_or_absent_dir "$OUT_DIR"
 LOG_DIR="$OUT_DIR/logs"
 mkdir -p "$LOG_DIR"
+check_file_bytes_helper "$LOG_DIR"
 SUMMARY="$OUT_DIR/build-summary.txt"
 ENV_FILE="$OUT_DIR/build.env"
 
@@ -535,13 +584,13 @@ run_step 03-write-delta-anchor \
 {
     printf 'from_snapshot=%s\n' "$FROM_SNAPSHOT"
     printf 'from_snapshot_sha256=%s\n' "$(hash_one "$FROM_SNAPSHOT")"
-    printf 'from_snapshot_bytes=%s\n' "$(wc -c < "$FROM_SNAPSHOT" | tr -d ' ')"
+    printf 'from_snapshot_bytes=%s\n' "$(file_bytes "$FROM_SNAPSHOT")"
     printf 'from_muhash=%s\n' "$FROM_EXPECTED_MUHASH"
     printf 'from_anchor_height=%s\n' "$FROM_ANCHOR_HEIGHT"
     printf 'from_anchor_hash=%s\n' "$(kv "$LOG_DIR/01-materialize-from-utxo-set.out" base_hash)"
     printf 'to_snapshot=%s\n' "$TO_SNAPSHOT"
     printf 'to_snapshot_sha256=%s\n' "$(hash_one "$TO_SNAPSHOT")"
-    printf 'to_snapshot_bytes=%s\n' "$(wc -c < "$TO_SNAPSHOT" | tr -d ' ')"
+    printf 'to_snapshot_bytes=%s\n' "$(file_bytes "$TO_SNAPSHOT")"
     printf 'to_muhash=%s\n' "$TO_EXPECTED_MUHASH"
     printf 'to_anchor_height=%s\n' "$TO_ANCHOR_HEIGHT"
     printf 'to_anchor_hash=%s\n' "$(kv "$LOG_DIR/02-materialize-to-utxo-set.out" base_hash)"
