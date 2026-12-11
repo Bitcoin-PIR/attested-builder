@@ -6,24 +6,37 @@ use std::{env, fs};
 mod evidence;
 mod receipt;
 mod root_payload;
+mod schema;
 mod signer;
+
+use dbpipeline::Schema;
 
 const DEFAULT_PROGRESS_INTERVAL_COINS: u64 = 5_000_000;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
+    // `--schema-v3` selects DB V3 (32-byte SHA-256 script keys) on every
+    // subcommand whose output depends on the key width.
+    let schema = match schema::take_schema_flag(&mut args) {
+        Ok(schema) => schema,
+        Err(e) => {
+            eprintln!("error: {e}");
+            usage(&args[0]);
+            return ExitCode::from(2);
+        }
+    };
     match args.get(1).map(String::as_str) {
         Some("verify-snapshot") if args.len() == 4 => verify_snapshot(&args[2], &args[3]),
         Some("compute-muhash") if args.len() == 3 => compute_muhash(&args[2]),
         Some("materialize-utxo-set") if args.len() == 7 => {
-            materialize_utxo_set(&args[2], &args[3], &args[4], &args[5], &args[6])
+            materialize_utxo_set(&args[2], &args[3], &args[4], &args[5], &args[6], schema)
         }
         Some("params-hash") if args.len() == 5 => params_hash(&args[2], &args[3], &args[4]),
         Some("build-utxo-chunks") if args.len() == 4 || args.len() == 5 => {
-            build_utxo_chunks(&args[2], &args[3], args.get(4))
+            build_utxo_chunks(&args[2], &args[3], args.get(4), schema)
         }
         Some("build-onion-pack") if args.len() == 4 || args.len() == 5 => {
-            build_onion_pack(&args[2], &args[3], args.get(4))
+            build_onion_pack(&args[2], &args[3], args.get(4), schema)
         }
         Some("write-delta-anchor") if args.len() == 5 => {
             write_delta_anchor(&args[2], &args[3], &args[4])
@@ -37,25 +50,32 @@ fn main() -> ExitCode {
         Some("build-delta-onion-pack") if args.len() == 4 || args.len() == 5 => {
             build_delta_onion_pack(&args[2], &args[3], args.get(4))
         }
-        Some("build-onion-data-cuckoo") if args.len() >= 4 => build_onion_data_cuckoo(&args),
-        Some("build-onion-index-cuckoo") if args.len() >= 4 => build_onion_index_cuckoo(&args),
-        Some("build-onion-merkle") if (5..=7).contains(&args.len()) => {
+        Some("build-onion-data-cuckoo") if args.len() >= 4 => {
+            build_onion_data_cuckoo(&args, schema)
+        }
+        Some("build-onion-index-cuckoo") if args.len() >= 4 => {
+            build_onion_index_cuckoo(&args, schema)
+        }
+        Some("build-onion-merkle") if schema == Schema::V3 && (5..=6).contains(&args.len()) => {
+            build_onion_merkle_v3(&args[2], &args[3], &args[4], args.get(5))
+        }
+        Some("build-onion-merkle") if schema == Schema::V2 && (5..=7).contains(&args.len()) => {
             build_onion_merkle(&args[2], &args[3], &args[4], &args[5..])
         }
         Some("build-index-cuckoo") if args.len() == 4 || args.len() == 6 => {
             match parse_optional_anchor(&args, 4) {
-                Ok(anchor) => build_index_cuckoo(&args[2], &args[3], anchor),
+                Ok(anchor) => build_index_cuckoo(&args[2], &args[3], anchor, schema),
                 Err(code) => code,
             }
         }
         Some("build-chunk-cuckoo") if args.len() == 4 || args.len() == 6 => {
             match parse_optional_anchor(&args, 4) {
-                Ok(anchor) => build_chunk_cuckoo(&args[2], &args[3], anchor),
+                Ok(anchor) => build_chunk_cuckoo(&args[2], &args[3], anchor, schema),
                 Err(code) => code,
             }
         }
         Some("build-bucket-merkle") if args.len() == 5 || args.len() == 6 => {
-            build_bucket_merkle(&args[2], &args[3], &args[4], args.get(5))
+            build_bucket_merkle(&args[2], &args[3], &args[4], args.get(5), schema)
         }
         Some("build-root-bundle-payload") if args.len() == 11 => {
             root_payload::build_root_bundle_payload(
@@ -65,6 +85,12 @@ fn main() -> ExitCode {
         }
         Some("build-root-bundle-payload-v2") if args.len() == 11 => {
             root_payload::build_root_bundle_payload_v2(
+                &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
+                &args[10],
+            )
+        }
+        Some("build-root-bundle-payload-v3") if args.len() == 11 => {
+            root_payload::build_root_bundle_payload_v3(
                 &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
                 &args[10],
             )
@@ -88,6 +114,9 @@ fn main() -> ExitCode {
             &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
         ),
         Some("write-build-evidence-v2") if args.len() == 10 => evidence::write_build_evidence_v2(
+            &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
+        ),
+        Some("write-build-evidence-v3") if args.len() == 10 => evidence::write_build_evidence_v3(
             &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
         ),
         Some("write-delta-build-evidence-v2") if args.len() == 10 => {
@@ -174,6 +203,7 @@ fn materialize_utxo_set(
     out_utxo_set: &str,
     anchor_height: &str,
     out_chain_anchor: &str,
+    schema: Schema,
 ) -> ExitCode {
     let Ok(anchor_height) = anchor_height.parse::<u32>() else {
         eprintln!("error: anchor height must be a u32: {anchor_height}");
@@ -187,11 +217,24 @@ fn materialize_utxo_set(
         eprintln!("error: output already exists: {out_chain_anchor}");
         return ExitCode::from(1);
     }
+    // The flat records are headerless: a DB V3 file is marked before it is
+    // installed, so it is never visible without its marker.
+    let script_key = match schema {
+        Schema::V2 => utxosnapshot::ScriptKey::Hash160,
+        Schema::V3 => utxosnapshot::ScriptKey::Sha256,
+    };
+    if let Err(e) = dbpipeline::refuse_stale_schema_marker(out_utxo_set)
+        .and_then(|()| dbpipeline::record_schema_marker(out_utxo_set, schema))
+    {
+        eprintln!("error: {e}");
+        return ExitCode::from(1);
+    }
 
-    match utxosnapshot::materialize_flat_utxo_set_with_progress(
+    match utxosnapshot::materialize_flat_utxo_set_keyed_with_progress(
         snapshot,
         out_utxo_set,
         expected_muhash,
+        script_key,
         progress_interval_coins(),
         progress_logger("materialize-utxo-set"),
     ) {
@@ -213,6 +256,9 @@ fn materialize_utxo_set(
             ExitCode::SUCCESS
         }
         Err(e) => {
+            if schema == Schema::V3 {
+                let _ = fs::remove_file(dbpipeline::schema_marker_path(out_utxo_set));
+            }
             eprintln!("error: {e}");
             ExitCode::from(1)
         }
@@ -269,11 +315,13 @@ fn usage(bin: &str) {
   {bin} build-bucket-merkle <batch_pir_cuckoo.bin> <chunk_pir_cuckoo.bin> <out-dir> [--root-only]\n\
   {bin} build-root-bundle-payload <out-dir> <network-magic-hex> <chain_anchor.bin> <muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
   {bin} build-root-bundle-payload-v2 <out-dir> <network-magic-hex> <chain_anchor.bin> <muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
+  {bin} build-root-bundle-payload-v3 <out-dir> <network-magic-hex> <chain_anchor.bin> <muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
   {bin} build-delta-root-bundle-payload <out-dir> <network-magic-hex> <delta_anchor.bin> <from-muhash-display-hex> <to-muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
   {bin} build-delta-root-bundle-payload-v2 <out-dir> <network-magic-hex> <delta_anchor.bin> <from-muhash-display-hex> <to-muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
   {bin} write-build-receipt <signed-root-bundle.bin> <snapshot.dat> <core-version> <out-receipt.txt>\n\
   {bin} write-build-evidence <out-dir> <snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
   {bin} write-build-evidence-v2 <out-dir> <snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
+  {bin} write-build-evidence-v3 <out-dir> <snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
   {bin} write-delta-build-evidence-v2 <out-dir> <to-snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
   {bin} attest-existing-layout <v1-proof-dir> <artifact-dir> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <issued-at-unix> <out-v2-proof-dir>\n\
   {bin} inspect-build-evidence <build-evidence.bin>\n\
@@ -284,7 +332,15 @@ fn usage(bin: &str) {
   {bin} generate-builder-key <out-builder-key.txt>\n\
   {bin} sign-root-bundle <payload.bin> <builder-key.txt> <out-signed-root-bundle.bin>\n\
   {bin} verify-root-bundle <signed-root-bundle.bin> <threshold> <trusted-pubkey-hex> [trusted-pubkey-hex...]\n\
-  {bin} params-hash <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size>"
+  {bin} params-hash <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size>\n\
+\n\
+DB V3 (32-byte SHA-256 script keys, in-bin Onion Merkle): add --schema-v3 to\n\
+materialize-utxo-set, build-utxo-chunks, build-index-cuckoo, build-chunk-cuckoo,\n\
+build-bucket-merkle, build-onion-pack, build-onion-data-cuckoo and\n\
+build-onion-index-cuckoo (the cuckoo stages then require --anchor), and run\n\
+  {bin} build-onion-merkle --schema-v3 <onion_index_bins.bin> <onion_packed_entries.bin> <out-dir> [entry-size]\n\
+which writes the Merkle paths into both files in place. A stage refuses\n\
+inputs built for the other schema."
     );
 }
 
@@ -303,7 +359,12 @@ fn parse_optional_anchor<'a>(
     Err(ExitCode::from(2))
 }
 
-fn build_utxo_chunks(flat_utxo_set: &str, out_dir: &str, partitions: Option<&String>) -> ExitCode {
+fn build_utxo_chunks(
+    flat_utxo_set: &str,
+    out_dir: &str,
+    partitions: Option<&String>,
+    schema: Schema,
+) -> ExitCode {
     let partitions = match partitions {
         Some(s) => match s.parse::<usize>() {
             Ok(n) if n > 0 => n,
@@ -318,7 +379,7 @@ fn build_utxo_chunks(flat_utxo_set: &str, out_dir: &str, partitions: Option<&Str
         partitions,
         ..Default::default()
     };
-    match dbpipeline::build_utxo_chunks(flat_utxo_set, out_dir, &options) {
+    match dbpipeline::build_utxo_chunks_with_schema(flat_utxo_set, out_dir, &options, schema) {
         Ok(report) => {
             println!("input_entries={}", report.input_entries);
             println!("dust_utxos_skipped={}", report.dust_utxos_skipped);
@@ -339,7 +400,12 @@ fn build_utxo_chunks(flat_utxo_set: &str, out_dir: &str, partitions: Option<&Str
     }
 }
 
-fn build_onion_pack(flat_utxo_set: &str, out_dir: &str, entry_size: Option<&String>) -> ExitCode {
+fn build_onion_pack(
+    flat_utxo_set: &str,
+    out_dir: &str,
+    entry_size: Option<&String>,
+    schema: Schema,
+) -> ExitCode {
     let entry_size = match entry_size {
         Some(s) => match s.parse::<usize>() {
             Ok(n) if n > 0 && n <= u16::MAX as usize => n,
@@ -357,7 +423,7 @@ fn build_onion_pack(flat_utxo_set: &str, out_dir: &str, entry_size: Option<&Stri
         entry_size,
         ..Default::default()
     };
-    match dbpipeline::build_onion_pack(flat_utxo_set, out_dir, &options) {
+    match dbpipeline::build_onion_pack_with_schema(flat_utxo_set, out_dir, &options, schema) {
         Ok(report) => {
             println!("input_entries={}", report.input_entries);
             println!("dust_utxos_skipped={}", report.dust_utxos_skipped);
@@ -500,7 +566,7 @@ fn build_delta_onion_pack(
     }
 }
 
-fn build_onion_data_cuckoo(args: &[String]) -> ExitCode {
+fn build_onion_data_cuckoo(args: &[String], schema: Schema) -> ExitCode {
     let packed_file = &args[2];
     let out_dir = &args[3];
     let (entry_size, anchor_path) =
@@ -509,7 +575,7 @@ fn build_onion_data_cuckoo(args: &[String]) -> ExitCode {
             Err(code) => return code,
         };
 
-    let options = match onion_data_cuckoo_options(anchor_path, entry_size) {
+    let options = match onion_data_cuckoo_options(anchor_path, entry_size, schema) {
         Ok(options) => options,
         Err(e) => {
             eprintln!("error: {e}");
@@ -517,7 +583,7 @@ fn build_onion_data_cuckoo(args: &[String]) -> ExitCode {
         }
     };
 
-    match dbpipeline::build_onion_data_cuckoo(packed_file, out_dir, &options) {
+    match dbpipeline::build_onion_data_cuckoo_with_schema(packed_file, out_dir, &options, schema) {
         Ok(report) => {
             println!("packed_entries={}", report.packed_entries);
             println!("bins_per_table={}", report.bins_per_table);
@@ -534,7 +600,7 @@ fn build_onion_data_cuckoo(args: &[String]) -> ExitCode {
     }
 }
 
-fn build_onion_index_cuckoo(args: &[String]) -> ExitCode {
+fn build_onion_index_cuckoo(args: &[String], schema: Schema) -> ExitCode {
     let index_file = &args[2];
     let out_dir = &args[3];
     let (entry_size, anchor_path) =
@@ -543,7 +609,7 @@ fn build_onion_index_cuckoo(args: &[String]) -> ExitCode {
             Err(code) => return code,
         };
 
-    let options = match onion_index_cuckoo_options(anchor_path, entry_size) {
+    let options = match onion_index_cuckoo_options(anchor_path, entry_size, schema) {
         Ok(options) => options,
         Err(e) => {
             eprintln!("error: {e}");
@@ -551,7 +617,7 @@ fn build_onion_index_cuckoo(args: &[String]) -> ExitCode {
         }
     };
 
-    match dbpipeline::build_onion_index_cuckoo(index_file, out_dir, &options) {
+    match dbpipeline::build_onion_index_cuckoo_with_schema(index_file, out_dir, &options, schema) {
         Ok(report) => {
             println!("index_entries={}", report.index_entries);
             println!("non_whale_entries={}", report.non_whale_entries);
@@ -614,6 +680,50 @@ fn build_onion_merkle(
                 "data_sibling_rows_file_bytes={}",
                 report.data_sibling_rows_file_bytes
             );
+            println!("super_root={}", hex::encode(report.super_root));
+            println!("entry_size={entry_size}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// DB V3: 75 INDEX trees and one CHUNK tree; the paths are written into the
+/// two input files in place.
+fn build_onion_merkle_v3(
+    index_bins: &str,
+    packed_entries: &str,
+    out_dir: &str,
+    entry_size: Option<&String>,
+) -> ExitCode {
+    let entry_size = match entry_size {
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if n > 0 && n <= u16::MAX as usize => n,
+            _ => {
+                eprintln!(
+                    "error: entry-size must be an integer in 1..={}: {s}",
+                    u16::MAX
+                );
+                return ExitCode::from(2);
+            }
+        },
+        None => dbpipeline::DEFAULT_ONION_ENTRY_SIZE,
+    };
+    match dbpipeline::build_onion_merkle_v3(index_bins, packed_entries, out_dir, entry_size) {
+        Ok(report) => {
+            println!("index_k={}", report.index_k);
+            println!("index_bins_per_table={}", report.index_bins_per_table);
+            println!("total_packed_entries={}", report.total_packed_entries);
+            println!("in_bin_levels={}", report.in_bin_levels);
+            println!("arity=2");
+            println!("tree_count={}", report.tree_count);
+            println!("index_tree_top_nodes={}", report.index_tree_top_nodes);
+            println!("chunk_tree_top_nodes={}", report.chunk_tree_top_nodes);
+            println!("tree_tops_file_bytes={}", report.tree_tops_file_bytes);
+            println!("roots_file_bytes={}", report.roots_file_bytes);
             println!("super_root={}", hex::encode(report.super_root));
             println!("entry_size={entry_size}");
             ExitCode::SUCCESS
@@ -695,15 +805,20 @@ fn parse_onion_entry_size_and_anchor<'a>(
     Ok((entry_size, anchor_path))
 }
 
-fn build_index_cuckoo(index_file: &str, output_file: &str, anchor_path: Option<&str>) -> ExitCode {
-    let options = match index_cuckoo_options(anchor_path) {
+fn build_index_cuckoo(
+    index_file: &str,
+    output_file: &str,
+    anchor_path: Option<&str>,
+    schema: Schema,
+) -> ExitCode {
+    let options = match index_cuckoo_options(anchor_path, schema) {
         Ok(options) => options,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     };
-    match dbpipeline::build_index_cuckoo(index_file, output_file, &options) {
+    match dbpipeline::build_index_cuckoo_with_schema(index_file, output_file, &options, schema) {
         Ok(report) => {
             println!("index_entries={}", report.index_entries);
             println!("bins_per_table={}", report.bins_per_table);
@@ -719,15 +834,20 @@ fn build_index_cuckoo(index_file: &str, output_file: &str, anchor_path: Option<&
     }
 }
 
-fn build_chunk_cuckoo(chunks_file: &str, output_file: &str, anchor_path: Option<&str>) -> ExitCode {
-    let options = match chunk_cuckoo_options(anchor_path) {
+fn build_chunk_cuckoo(
+    chunks_file: &str,
+    output_file: &str,
+    anchor_path: Option<&str>,
+    schema: Schema,
+) -> ExitCode {
+    let options = match chunk_cuckoo_options(anchor_path, schema) {
         Ok(options) => options,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     };
-    match dbpipeline::build_chunk_cuckoo(chunks_file, output_file, &options) {
+    match dbpipeline::build_chunk_cuckoo_with_schema(chunks_file, output_file, &options, schema) {
         Ok(report) => {
             println!("chunks={}", report.chunks);
             println!("bins_per_table={}", report.bins_per_table);
@@ -748,6 +868,7 @@ fn build_bucket_merkle(
     chunk_cuckoo: &str,
     out_dir: &str,
     mode: Option<&String>,
+    schema: Schema,
 ) -> ExitCode {
     let root_only = match mode.map(String::as_str) {
         None => false,
@@ -758,11 +879,12 @@ fn build_bucket_merkle(
         }
     };
     let options = dbpipeline::BucketMerkleOptions { root_only };
-    match dbpipeline::build_bucket_merkle_with_options(
+    match dbpipeline::build_bucket_merkle_with_schema(
         index_cuckoo,
         chunk_cuckoo,
         out_dir,
         &options,
+        schema,
     ) {
         Ok(report) => {
             println!("index_bins_per_table={}", report.index_bins_per_table);
@@ -784,10 +906,11 @@ fn build_bucket_merkle(
 
 fn index_cuckoo_options(
     anchor_path: Option<&str>,
+    schema: Schema,
 ) -> Result<dbpipeline::IndexCuckooOptions, String> {
     match anchor_path {
         Some(path) => {
-            let source = load_anchor_seed_source(path)?;
+            let source = load_anchor_seed_source(path, schema)?;
             source.print_seed_source();
             println!("index_master_seed=0x{:016x}", source.index_master_seed());
             println!("index_tag_seed=0x{:016x}", source.index_tag_seed());
@@ -799,6 +922,7 @@ fn index_cuckoo_options(
             })
         }
         None => {
+            require_legacy_seeds_allowed(schema)?;
             let options = dbpipeline::IndexCuckooOptions::default();
             println!("seed_source=legacy");
             println!("index_master_seed=0x{:016x}", options.master_seed);
@@ -810,10 +934,11 @@ fn index_cuckoo_options(
 
 fn chunk_cuckoo_options(
     anchor_path: Option<&str>,
+    schema: Schema,
 ) -> Result<dbpipeline::ChunkCuckooOptions, String> {
     match anchor_path {
         Some(path) => {
-            let source = load_anchor_seed_source(path)?;
+            let source = load_anchor_seed_source(path, schema)?;
             source.print_seed_source();
             println!("chunk_master_seed=0x{:016x}", source.chunk_master_seed());
             Ok(dbpipeline::ChunkCuckooOptions {
@@ -823,6 +948,7 @@ fn chunk_cuckoo_options(
             })
         }
         None => {
+            require_legacy_seeds_allowed(schema)?;
             let options = dbpipeline::ChunkCuckooOptions::default();
             println!("seed_source=legacy");
             println!("chunk_master_seed=0x{:016x}", options.master_seed);
@@ -834,10 +960,11 @@ fn chunk_cuckoo_options(
 fn onion_data_cuckoo_options(
     anchor_path: Option<&str>,
     entry_size: usize,
+    schema: Schema,
 ) -> Result<dbpipeline::OnionDataCuckooOptions, String> {
     match anchor_path {
         Some(path) => {
-            let source = load_anchor_seed_source(path)?;
+            let source = load_anchor_seed_source(path, schema)?;
             source.print_seed_source();
             println!(
                 "onion_data_master_seed=0x{:016x}",
@@ -851,6 +978,7 @@ fn onion_data_cuckoo_options(
             })
         }
         None => {
+            require_legacy_seeds_allowed(schema)?;
             let options = dbpipeline::OnionDataCuckooOptions {
                 entry_size,
                 ..Default::default()
@@ -865,10 +993,11 @@ fn onion_data_cuckoo_options(
 fn onion_index_cuckoo_options(
     anchor_path: Option<&str>,
     entry_size: usize,
+    schema: Schema,
 ) -> Result<dbpipeline::OnionIndexCuckooOptions, String> {
     match anchor_path {
         Some(path) => {
-            let source = load_anchor_seed_source(path)?;
+            let source = load_anchor_seed_source(path, schema)?;
             source.print_seed_source();
             println!(
                 "onion_index_master_seed=0x{:016x}",
@@ -884,6 +1013,7 @@ fn onion_index_cuckoo_options(
             })
         }
         None => {
+            require_legacy_seeds_allowed(schema)?;
             let options = dbpipeline::OnionIndexCuckooOptions {
                 entry_size,
                 ..Default::default()
@@ -959,19 +1089,31 @@ impl AnchorSeedSource {
     }
 }
 
-fn load_anchor_seed_source(path: &str) -> Result<AnchorSeedSource, String> {
+/// The hardcoded legacy seeds exist for DB V2 only: a DB V3 table is seeded
+/// from its chain or delta anchor.
+fn require_legacy_seeds_allowed(schema: Schema) -> Result<(), String> {
+    match schema {
+        Schema::V2 => Ok(()),
+        Schema::V3 => Err(format!(
+            "{} requires --anchor to select the DB V3 seeds and header magic",
+            schema::SCHEMA_V3_FLAG
+        )),
+    }
+}
+
+fn load_anchor_seed_source(path: &str, schema: Schema) -> Result<AnchorSeedSource, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read anchor {path}: {e}"))?;
     match bytes.len() {
         rootbundle::CHAIN_ANCHOR_BYTES => {
             let anchor = rootbundle::ChainAnchor::from_bytes(&bytes)
                 .map_err(|e| format!("failed to decode chain anchor {path}: {e}"))?;
-            let seeds = rootbundle::SnapshotSeeds::derive(&anchor);
+            let seeds = schema::snapshot_seeds(schema, &anchor);
             Ok(AnchorSeedSource::Snapshot(anchor, seeds))
         }
         rootbundle::DELTA_ANCHOR_BYTES => {
             let anchor = rootbundle::DeltaAnchor::from_bytes(&bytes)
                 .map_err(|e| format!("failed to decode delta anchor {path}: {e}"))?;
-            let seeds = rootbundle::DeltaSeeds::derive(&anchor);
+            let seeds = schema::delta_seeds(schema, &anchor);
             Ok(AnchorSeedSource::Delta(anchor, seeds))
         }
         len => Err(format!(
