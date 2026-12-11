@@ -78,12 +78,12 @@ fn v3_build_params_are_byte_stable_and_bind_the_onion_bins() {
     assert_eq!(
         hex::encode(params.encode()),
         "0300500020002000250028000100100027004b000300b4a1080004000200150014040000c000c07cba2800\
-         0150000300063e1000030002002c0015020000c000c07cba200000000d000027001700900050000800\
-         2000000062b90e00d4280000ac960000"
+         0150000300063e1000030002002c0015020000c000c07cba200000000d000027001700850050000800\
+         20000800020062b90e00d4280000ac960000"
     );
     assert_eq!(
         hex::encode(params.params_hash()),
-        "2ec5767f55baec207f21db23f8e76f5fbcc92989168b177af9aa1f7a9e17669f"
+        "0d9f9618ea11e3168786ab507e831d09d232080ebad65cac850441035fbed6ba"
     );
     assert_eq!(
         hex::encode(
@@ -93,7 +93,7 @@ fn v3_build_params_are_byte_stable_and_bind_the_onion_bins() {
             }
             .params_hash()
         ),
-        "5e50352b5779faa906655c77560247cab8fb33b914f92c7db41db0cf94f1e759"
+        "42b34609bd6ac2d4256c2794e9153843ab92e81a113ce47645214572d606dd65"
     );
 
     let mut changed = [params; 6];
@@ -108,14 +108,22 @@ fn v3_build_params_are_byte_stable_and_bind_the_onion_bins() {
     }
 }
 
-/// The Onion trailer of the V3 preimage keeps the V2 slot order: CHUNK
-/// groups, bucket Merkle arity (8), Merkle hash size, CHUNK Merkle item pad.
+/// The Onion trailer of the V3 preimage keeps the V2 slot order for CHUNK
+/// groups, bucket Merkle arity (8) and Merkle hash size. Where V2 has a zero
+/// pad, V3 has the Merkle sibling levels stored in each Onion bin (8), and it
+/// appends the Onion Merkle arity (2): 102 bytes.
 #[test]
 fn v3_build_params_keep_the_v2_onion_trailer_slots() {
     let v2 = BuildParamsV2::current_snapshot(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572)
         .encode();
     let v3 = BuildParamsV3::current(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572).encode();
     // V3 has two more u16 header fields, so its trailer starts 4 bytes later.
-    assert_eq!(v3[80..88], v2[76..84]);
+    assert_eq!(v3.len(), 102);
+    assert_eq!(v3[80..86], v2[76..82]);
     assert_eq!(v3[82..84], 8u16.to_le_bytes());
+    assert_eq!(v2[82..84], 0u16.to_le_bytes());
+    assert_eq!(v3[86..88], 8u16.to_le_bytes());
+    assert_eq!(v3[88..90], 2u16.to_le_bytes());
+    // 3,328-byte bins: (3,328 - 256) / 23 slots.
+    assert_eq!(v3[78..80], 133u16.to_le_bytes());
 }

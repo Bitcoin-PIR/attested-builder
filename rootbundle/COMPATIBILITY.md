@@ -25,6 +25,12 @@ or V2 encodings, so every existing bundle and BuildEvidence stays accepted.
 The V3 seed domain (`SEED_TAG_PREFIX_V2`) is likewise separate from the V1
 one.
 
+The encoding is 102 bytes. After `merkle_hash_bytes` come
+`in_bin_merkle_levels` (8: every OnionPIR bin ends in 256 bytes of binary
+Merkle siblings; V2 has a zero pad there) and the Onion `merkle_arity` (2), and
+`index_slots_per_bin` is `(onion_entry_size - 256) / 23`. The builder has not
+produced a V3 BuildEvidence, so the earlier 100-byte form binds nothing.
+
 The V3 preimage and hash vectors in `tests/golden_vectors.rs` are shared with
 the BitcoinPIR repository (`vendor/rootbundle`, `pir-db-attest` and the web
 verifier assert the same bytes). The V3 seed vectors in `src/lib.rs` equal
