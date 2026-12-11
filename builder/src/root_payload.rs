@@ -684,6 +684,64 @@ pub fn build_delta_root_bundle_payload_v2(
     issued_at: &str,
     out_payload: &str,
 ) -> ExitCode {
+    build_delta_root_bundle_payload_typed(
+        out_dir,
+        network_magic_hex,
+        delta_anchor_path,
+        from_muhash_display_hex,
+        to_muhash_display_hex,
+        index_bins_per_table,
+        chunk_bins_per_table,
+        onion_entry_size,
+        issued_at,
+        out_payload,
+        dbpipeline::Schema::V2,
+    )
+}
+
+/// Build a delta root payload of a DB V3 database; see
+/// [`build_root_bundle_payload_v3`].
+pub fn build_delta_root_bundle_payload_v3(
+    out_dir: &str,
+    network_magic_hex: &str,
+    delta_anchor_path: &str,
+    from_muhash_display_hex: &str,
+    to_muhash_display_hex: &str,
+    index_bins_per_table: &str,
+    chunk_bins_per_table: &str,
+    onion_entry_size: &str,
+    issued_at: &str,
+    out_payload: &str,
+) -> ExitCode {
+    build_delta_root_bundle_payload_typed(
+        out_dir,
+        network_magic_hex,
+        delta_anchor_path,
+        from_muhash_display_hex,
+        to_muhash_display_hex,
+        index_bins_per_table,
+        chunk_bins_per_table,
+        onion_entry_size,
+        issued_at,
+        out_payload,
+        dbpipeline::Schema::V3,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_delta_root_bundle_payload_typed(
+    out_dir: &str,
+    network_magic_hex: &str,
+    delta_anchor_path: &str,
+    from_muhash_display_hex: &str,
+    to_muhash_display_hex: &str,
+    index_bins_per_table: &str,
+    chunk_bins_per_table: &str,
+    onion_entry_size: &str,
+    issued_at: &str,
+    out_payload: &str,
+    schema: dbpipeline::Schema,
+) -> ExitCode {
     let result = (|| {
         let network_magic = parse_hex_array::<4>(network_magic_hex, "network-magic-hex")?;
         let delta_anchor = rootbundle::DeltaAnchor::load(delta_anchor_path)
@@ -693,13 +751,21 @@ pub fn build_delta_root_bundle_payload_v2(
         let onion_entry_size = parse_u32_arg(onion_entry_size, "onion-entry-size")?;
         let issued_at = parse_i64_arg(issued_at, "issued-at-unix")?;
         let out_dir = Path::new(out_dir);
-        let layout = dbpipeline::inspect_full_build_onion_layout_v2(out_dir)
-            .map_err(|e| format!("final Onion layout check failed: {e}"))?;
+        let layout = inspect_full_build_onion_layout(out_dir, schema)?;
         if layout.entry_size != onion_entry_size {
             return Err(format!(
                 "onion entry size mismatch: requested {onion_entry_size}, scanner found {}",
                 layout.entry_size
             ));
+        }
+        if schema == dbpipeline::Schema::V3 {
+            verify_dpf_tables(
+                out_dir,
+                schema,
+                index_bins_per_table,
+                chunk_bins_per_table,
+                &layout,
+            )?;
         }
         let from_muhash = parse_muhash_display_hex(from_muhash_display_hex)?;
         let mut payload = root_bundle_payload_from_dir(
@@ -718,21 +784,21 @@ pub fn build_delta_root_bundle_payload_v2(
                 root: from_muhash,
             }],
         )?;
-        let params = rootbundle::BuildParamsV2::current_snapshot(
-            index_bins_per_table,
-            chunk_bins_per_table,
-            layout.entry_size,
-            layout.total_packed_entries,
-            layout.index_bins_per_table,
-            layout.chunk_bins_per_table,
-        );
-        payload.params_hash = params.params_hash();
+        let (params_version, params_hash) =
+            typed_params_hash(schema, index_bins_per_table, chunk_bins_per_table, &layout);
+        payload.params_hash = params_hash;
         let (payload_bytes, payload_sha256) = write_payload_file(&payload, Path::new(out_payload))?;
-        Ok::<_, String>((payload, layout, payload_bytes, payload_sha256))
+        Ok::<_, String>((
+            payload,
+            layout,
+            params_version,
+            payload_bytes,
+            payload_sha256,
+        ))
     })();
 
     match result {
-        Ok((payload, layout, payload_bytes, payload_sha256)) => {
+        Ok((payload, layout, params_version, payload_bytes, payload_sha256)) => {
             println!("network_magic={}", hex::encode(payload.network_magic));
             println!("build_kind=delta");
             println!("from_anchor_height={}", payload.from_anchor.height);
@@ -747,7 +813,7 @@ pub fn build_delta_root_bundle_payload_v2(
             );
             println!("muhash={to_muhash_display_hex}");
             println!("params_hash={}", hex::encode(payload.params_hash));
-            println!("params_version=2");
+            println!("params_version={params_version}");
             println!("onion_total_packed_entries={}", layout.total_packed_entries);
             println!("onion_index_bins_per_table={}", layout.index_bins_per_table);
             println!("onion_chunk_bins_per_table={}", layout.chunk_bins_per_table);

@@ -467,6 +467,31 @@ pub fn write_delta_build_evidence_v2(
     )
 }
 
+/// Emit evidence v3 for a DB V3 delta built in this invocation.
+pub fn write_delta_build_evidence_v3(
+    out_dir: &str,
+    to_snapshot: &str,
+    core_version: &str,
+    builder_git_commit: &str,
+    builder_binary: &str,
+    tee_platform: &str,
+    tee_image_measurement_hex_or_none: &str,
+    out_evidence: &str,
+) -> ExitCode {
+    write_full_build_evidence(
+        out_dir,
+        to_snapshot,
+        core_version,
+        builder_git_commit,
+        builder_binary,
+        tee_platform,
+        tee_image_measurement_hex_or_none,
+        out_evidence,
+        rootbundle::BuildKind::Delta,
+        EVIDENCE_VERSION_V3,
+    )
+}
+
 fn write_full_build_evidence_v2(
     out_dir: &str,
     snapshot: &str,

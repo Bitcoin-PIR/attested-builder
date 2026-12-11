@@ -42,13 +42,13 @@ fn main() -> ExitCode {
             write_delta_anchor(&args[2], &args[3], &args[4])
         }
         Some("build-grouped-delta") if args.len() == 5 => {
-            build_grouped_delta(&args[2], &args[3], &args[4])
+            build_grouped_delta(&args[2], &args[3], &args[4], schema)
         }
         Some("build-delta-chunks") if args.len() == 5 => {
-            build_delta_chunks(&args[2], &args[3], &args[4])
+            build_delta_chunks(&args[2], &args[3], &args[4], schema)
         }
         Some("build-delta-onion-pack") if args.len() == 4 || args.len() == 5 => {
-            build_delta_onion_pack(&args[2], &args[3], args.get(4))
+            build_delta_onion_pack(&args[2], &args[3], args.get(4), schema)
         }
         Some("build-onion-data-cuckoo") if args.len() >= 4 => {
             build_onion_data_cuckoo(&args, schema)
@@ -107,6 +107,12 @@ fn main() -> ExitCode {
                 &args[10], &args[11],
             )
         }
+        Some("build-delta-root-bundle-payload-v3") if args.len() == 12 => {
+            root_payload::build_delta_root_bundle_payload_v3(
+                &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
+                &args[10], &args[11],
+            )
+        }
         Some("write-build-receipt") if args.len() == 6 => {
             receipt::write_build_receipt(&args[2], &args[3], &args[4], &args[5])
         }
@@ -121,6 +127,11 @@ fn main() -> ExitCode {
         ),
         Some("write-delta-build-evidence-v2") if args.len() == 10 => {
             evidence::write_delta_build_evidence_v2(
+                &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
+            )
+        }
+        Some("write-delta-build-evidence-v3") if args.len() == 10 => {
+            evidence::write_delta_build_evidence_v3(
                 &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
             )
         }
@@ -318,11 +329,13 @@ fn usage(bin: &str) {
   {bin} build-root-bundle-payload-v3 <out-dir> <network-magic-hex> <chain_anchor.bin> <muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
   {bin} build-delta-root-bundle-payload <out-dir> <network-magic-hex> <delta_anchor.bin> <from-muhash-display-hex> <to-muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
   {bin} build-delta-root-bundle-payload-v2 <out-dir> <network-magic-hex> <delta_anchor.bin> <from-muhash-display-hex> <to-muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
+  {bin} build-delta-root-bundle-payload-v3 <out-dir> <network-magic-hex> <delta_anchor.bin> <from-muhash-display-hex> <to-muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
   {bin} write-build-receipt <signed-root-bundle.bin> <snapshot.dat> <core-version> <out-receipt.txt>\n\
   {bin} write-build-evidence <out-dir> <snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
   {bin} write-build-evidence-v2 <out-dir> <snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
   {bin} write-build-evidence-v3 <out-dir> <snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
   {bin} write-delta-build-evidence-v2 <out-dir> <to-snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
+  {bin} write-delta-build-evidence-v3 <out-dir> <to-snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
   {bin} attest-existing-layout <v1-proof-dir> <artifact-dir> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <issued-at-unix> <out-v2-proof-dir>\n\
   {bin} inspect-build-evidence <build-evidence.bin>\n\
   {bin} verify-build-evidence <build-evidence.bin> [--snapshot <snapshot.dat>] [--builder-bin <path>] [--payload <root-bundle-payload.bin>] [--database-manifest <path>] [--all-artifacts-manifest <path>] [--server-db-manifest <path>] [--expected-muhash <hex>] [--expected-anchor-height <height>] [--expected-anchor-hash <hex>] [--expected-report-data <64-byte-hex>] [--sev-snp-report <report.bin>]\n\
@@ -335,9 +348,10 @@ fn usage(bin: &str) {
   {bin} params-hash <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size>\n\
 \n\
 DB V3 (32-byte SHA-256 script keys, in-bin Onion Merkle): add --schema-v3 to\n\
-materialize-utxo-set, build-utxo-chunks, build-index-cuckoo, build-chunk-cuckoo,\n\
-build-bucket-merkle, build-onion-pack, build-onion-data-cuckoo and\n\
-build-onion-index-cuckoo (the cuckoo stages then require --anchor), and run\n\
+materialize-utxo-set, build-utxo-chunks, build-grouped-delta, build-delta-chunks,\n\
+build-index-cuckoo, build-chunk-cuckoo, build-bucket-merkle, build-onion-pack,\n\
+build-delta-onion-pack, build-onion-data-cuckoo and build-onion-index-cuckoo\n\
+(the cuckoo stages then require --anchor), and run\n\
   {bin} build-onion-merkle --schema-v3 <onion_index_bins.bin> <onion_packed_entries.bin> <out-dir> [entry-size]\n\
 which writes the Merkle paths into both files in place. A stage refuses\n\
 inputs built for the other schema."
@@ -478,12 +492,18 @@ fn write_delta_anchor(from_anchor_path: &str, to_anchor_path: &str, out_path: &s
     }
 }
 
-fn build_grouped_delta(from_utxo_set: &str, to_utxo_set: &str, out_grouped: &str) -> ExitCode {
-    match dbpipeline::build_grouped_delta_from_flat_sets(
+fn build_grouped_delta(
+    from_utxo_set: &str,
+    to_utxo_set: &str,
+    out_grouped: &str,
+    schema: Schema,
+) -> ExitCode {
+    match dbpipeline::build_grouped_delta_from_flat_sets_with_schema(
         from_utxo_set,
         to_utxo_set,
         out_grouped,
         &dbpipeline::DeltaBuildOptions::default(),
+        schema,
     ) {
         Ok(report) => {
             println!("from_entries={}", report.from_entries);
@@ -503,8 +523,14 @@ fn build_grouped_delta(from_utxo_set: &str, to_utxo_set: &str, out_grouped: &str
     }
 }
 
-fn build_delta_chunks(grouped_delta: &str, chunks_file: &str, index_file: &str) -> ExitCode {
-    match dbpipeline::build_delta_chunks(grouped_delta, chunks_file, index_file) {
+fn build_delta_chunks(
+    grouped_delta: &str,
+    chunks_file: &str,
+    index_file: &str,
+    schema: Schema,
+) -> ExitCode {
+    match dbpipeline::build_delta_chunks_with_schema(grouped_delta, chunks_file, index_file, schema)
+    {
         Ok(report) => {
             println!("scripts={}", report.scripts);
             println!("chunks_written={}", report.chunks_written);
@@ -527,6 +553,7 @@ fn build_delta_onion_pack(
     grouped_delta: &str,
     out_dir: &str,
     entry_size: Option<&String>,
+    schema: Schema,
 ) -> ExitCode {
     let entry_size = match entry_size {
         Some(s) => match s.parse::<usize>() {
@@ -545,7 +572,7 @@ fn build_delta_onion_pack(
         entry_size,
         ..Default::default()
     };
-    match dbpipeline::build_delta_onion_pack(grouped_delta, out_dir, &options) {
+    match dbpipeline::build_delta_onion_pack_with_schema(grouped_delta, out_dir, &options, schema) {
         Ok(report) => {
             println!("scripts={}", report.scripts);
             println!("whale_spks_excluded={}", report.whale_spks_excluded);
