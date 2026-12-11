@@ -1098,23 +1098,50 @@ pub fn build_grouped_delta_from_flat_sets(
     out_grouped_delta_path: impl AsRef<Path>,
     options: &DeltaBuildOptions,
 ) -> Result<DeltaBuildReport, PipelineError> {
+    build_grouped_delta_from_flat_sets_with_schema(
+        from_flat_utxo_path,
+        to_flat_utxo_path,
+        out_grouped_delta_path,
+        options,
+        Schema::V2,
+    )
+}
+
+/// [`build_grouped_delta_from_flat_sets`] for either DB schema. Both flat
+/// inputs must carry the schema's marker. A DB V3 grouped delta has 32-byte
+/// script keys; the file has no header and no key width in it, so it is
+/// marked.
+pub fn build_grouped_delta_from_flat_sets_with_schema(
+    from_flat_utxo_path: impl AsRef<Path>,
+    to_flat_utxo_path: impl AsRef<Path>,
+    out_grouped_delta_path: impl AsRef<Path>,
+    options: &DeltaBuildOptions,
+    schema: Schema,
+) -> Result<DeltaBuildReport, PipelineError> {
     let from_flat_utxo_path = from_flat_utxo_path.as_ref();
     let to_flat_utxo_path = to_flat_utxo_path.as_ref();
     let out_grouped_delta_path = out_grouped_delta_path.as_ref();
+    require_schema_marker(from_flat_utxo_path, schema)?;
+    require_schema_marker(to_flat_utxo_path, schema)?;
     if out_grouped_delta_path.exists() {
         return Err(PipelineError::OutputExists(
             out_grouped_delta_path.to_path_buf(),
         ));
     }
+    refuse_stale_schema_marker(out_grouped_delta_path)?;
     let tmp = temp_path(out_grouped_delta_path);
     if tmp.exists() {
         return Err(PipelineError::OutputExists(tmp));
     }
 
-    let result = delta::build(from_flat_utxo_path, to_flat_utxo_path, &tmp, options);
+    let result = match schema {
+        Schema::V2 => delta::build(from_flat_utxo_path, to_flat_utxo_path, &tmp, options),
+        Schema::V3 => delta::build_v3(from_flat_utxo_path, to_flat_utxo_path, &tmp, options),
+    };
 
     match result {
         Ok(report) => {
+            record_schema_marker(out_grouped_delta_path, schema)?;
             std::fs::rename(&tmp, out_grouped_delta_path)?;
             Ok(report)
         }
@@ -1130,14 +1157,27 @@ pub fn build_delta_chunks(
     chunks_path: impl AsRef<Path>,
     index_path: impl AsRef<Path>,
 ) -> Result<DeltaChunkBuildReport, PipelineError> {
+    build_delta_chunks_with_schema(grouped_delta_path, chunks_path, index_path, Schema::V2)
+}
+
+/// [`build_delta_chunks`] for either DB schema: 32-byte keys in the grouped
+/// delta and 37-byte INDEX records for DB V3, both marked.
+pub fn build_delta_chunks_with_schema(
+    grouped_delta_path: impl AsRef<Path>,
+    chunks_path: impl AsRef<Path>,
+    index_path: impl AsRef<Path>,
+    schema: Schema,
+) -> Result<DeltaChunkBuildReport, PipelineError> {
     let grouped_delta_path = grouped_delta_path.as_ref();
     let chunks_path = chunks_path.as_ref();
     let index_path = index_path.as_ref();
+    require_schema_marker(grouped_delta_path, schema)?;
     for path in [chunks_path, index_path] {
         if path.exists() {
             return Err(PipelineError::OutputExists(path.to_path_buf()));
         }
     }
+    refuse_stale_schema_marker(index_path)?;
     let chunks_tmp = temp_path(chunks_path);
     let index_tmp = temp_path(index_path);
     for path in [&chunks_tmp, &index_tmp] {
@@ -1146,9 +1186,10 @@ pub fn build_delta_chunks(
         }
     }
 
-    let result = build_delta_chunks_inner(grouped_delta_path, &chunks_tmp, &index_tmp);
+    let result = build_delta_chunks_inner(grouped_delta_path, &chunks_tmp, &index_tmp, schema);
     match result {
         Ok(report) => {
+            record_schema_marker(index_path, schema)?;
             std::fs::rename(&chunks_tmp, chunks_path)?;
             std::fs::rename(&index_tmp, index_path)?;
             Ok(report)
@@ -1166,10 +1207,25 @@ pub fn build_delta_onion_pack(
     out_dir: impl AsRef<Path>,
     options: &OnionPackOptions,
 ) -> Result<DeltaOnionPackReport, PipelineError> {
+    build_delta_onion_pack_with_schema(grouped_delta_path, out_dir, options, Schema::V2)
+}
+
+/// [`build_delta_onion_pack`] for either DB schema. As in
+/// [`build_onion_pack_with_schema`], a DB V3 packed entry keeps its last 256
+/// bytes zero for its Merkle path and the Onion INDEX records are 39 bytes
+/// and marked.
+pub fn build_delta_onion_pack_with_schema(
+    grouped_delta_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &OnionPackOptions,
+    schema: Schema,
+) -> Result<DeltaOnionPackReport, PipelineError> {
     validate_onion_entry_size(options.entry_size)?;
+    let payload_size = schema.onion_payload_size(options.entry_size)?;
 
     let grouped_delta_path = grouped_delta_path.as_ref();
     let out_dir = out_dir.as_ref();
+    require_schema_marker(grouped_delta_path, schema)?;
     std::fs::create_dir_all(out_dir)?;
 
     let packed_path = out_dir.join(ONION_PACKED_ENTRIES_FILENAME);
@@ -1179,6 +1235,7 @@ pub fn build_delta_onion_pack(
             return Err(PipelineError::OutputExists(path.clone()));
         }
     }
+    refuse_stale_schema_marker(&index_path)?;
     let packed_tmp = temp_path(&packed_path);
     let index_tmp = temp_path(&index_path);
     for path in [&packed_tmp, &index_tmp] {
@@ -1187,9 +1244,17 @@ pub fn build_delta_onion_pack(
         }
     }
 
-    let result = build_delta_onion_pack_inner(grouped_delta_path, &packed_tmp, &index_tmp, options);
+    let result = build_delta_onion_pack_inner(
+        grouped_delta_path,
+        &packed_tmp,
+        &index_tmp,
+        options,
+        payload_size,
+        schema,
+    );
     match result {
         Ok(report) => {
+            record_schema_marker(&index_path, schema)?;
             std::fs::rename(&packed_tmp, packed_path)?;
             std::fs::rename(&index_tmp, index_path)?;
             Ok(report)
@@ -2065,6 +2130,7 @@ fn build_delta_chunks_inner(
     grouped_delta_path: &Path,
     chunks_path: &Path,
     index_path: &Path,
+    schema: Schema,
 ) -> Result<DeltaChunkBuildReport, PipelineError> {
     let data = std::fs::read(grouped_delta_path)?;
     let mut chunks_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(chunks_path)?);
@@ -2084,13 +2150,17 @@ fn build_delta_chunks_inner(
     };
 
     for _ in 0..num_scripts {
-        let (script_hash, delta_bytes) =
-            read_delta_group_body(&data, &mut pos, grouped_delta_path)?;
+        let (script_hash, delta_bytes) = read_delta_group_body(
+            &data,
+            &mut pos,
+            grouped_delta_path,
+            schema.script_hash_size(),
+        )?;
         let num_chunks = delta_bytes.len().div_ceil(CHUNK_SIZE);
         report.index_entries += 1;
 
         if num_chunks > u8::MAX as usize {
-            write_index_entry(&mut index_writer, &script_hash, 0, 0)?;
+            write_index_entry(&mut index_writer, script_hash, 0, 0)?;
             report.skipped_too_large += 1;
             continue;
         }
@@ -2105,7 +2175,7 @@ fn build_delta_chunks_inner(
         }
         write_index_entry(
             &mut index_writer,
-            &script_hash,
+            script_hash,
             next_chunk_id as u32,
             num_chunks as u8,
         )?;
@@ -2124,7 +2194,7 @@ fn build_delta_chunks_inner(
     chunks_writer.flush()?;
     index_writer.flush()?;
     report.chunks_file_bytes = next_chunk_id * CHUNK_SIZE as u64;
-    report.index_file_bytes = report.index_entries * INDEX_RECORD_SIZE as u64;
+    report.index_file_bytes = report.index_entries * schema.index_record_size() as u64;
     Ok(report)
 }
 
@@ -2133,10 +2203,12 @@ fn build_delta_onion_pack_inner(
     packed_path: &Path,
     index_path: &Path,
     options: &OnionPackOptions,
+    payload_size: usize,
+    schema: Schema,
 ) -> Result<DeltaOnionPackReport, PipelineError> {
     let data = std::fs::read(grouped_delta_path)?;
     let packed_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(packed_path)?);
-    let mut packer = OnionPacker::new(packed_writer, options.entry_size, options.entry_size);
+    let mut packer = OnionPacker::new(packed_writer, options.entry_size, payload_size);
     let mut index_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(index_path)?);
     let mut pos = 0usize;
     let num_scripts = read_delta_u32(&data, &mut pos, grouped_delta_path)? as usize;
@@ -2153,19 +2225,23 @@ fn build_delta_onion_pack_inner(
     };
 
     for _ in 0..num_scripts {
-        let (script_hash, delta_bytes) =
-            read_delta_group_body(&data, &mut pos, grouped_delta_path)?;
+        let (script_hash, delta_bytes) = read_delta_group_body(
+            &data,
+            &mut pos,
+            grouped_delta_path,
+            schema.script_hash_size(),
+        )?;
         report.max_serialized_len = report.max_serialized_len.max(delta_bytes.len());
-        if delta_bytes.len().div_ceil(options.entry_size) > u8::MAX as usize {
-            write_onion_index_entry(&mut index_writer, &script_hash, 0, 0, ONION_WHALE_FLAG)?;
+        if delta_bytes.len().div_ceil(payload_size) > u8::MAX as usize {
+            write_onion_index_entry(&mut index_writer, script_hash, 0, 0, ONION_WHALE_FLAG)?;
             report.whale_spks_excluded += 1;
             continue;
         }
 
-        let (entry_id, byte_offset, num_entries) = packer.pack(&script_hash, delta_bytes)?;
+        let (entry_id, byte_offset, num_entries) = packer.pack(script_hash, delta_bytes)?;
         write_onion_index_entry(
             &mut index_writer,
-            &script_hash,
+            script_hash,
             entry_id,
             byte_offset,
             num_entries,
@@ -2183,8 +2259,8 @@ fn build_delta_onion_pack_inner(
     index_writer.flush()?;
     report.onion_entries = packer.entry_count;
     report.packed_file_bytes = packer.entry_count * options.entry_size as u64;
-    report.index_file_bytes =
-        (report.groups_packed + report.whale_spks_excluded) * ONION_INDEX_RECORD_SIZE as u64;
+    report.index_file_bytes = (report.groups_packed + report.whale_spks_excluded)
+        * schema.onion_index_record_size() as u64;
     report.data_bytes = packer.total_data;
     report.padding_bytes = packer.total_padding;
     Ok(report)
@@ -4726,19 +4802,16 @@ fn take_delta_bytes<'a>(
     Ok(out)
 }
 
+/// One script of a grouped delta: its key (`script_hash_size` bytes) and its
+/// delta body. The file carries no key width, so a file read with the other
+/// schema's width leaves the varint structure and is reported as malformed.
 fn read_delta_group_body<'a>(
     data: &'a [u8],
     pos: &mut usize,
     path: &Path,
-) -> Result<([u8; SCRIPT_HASH_SIZE], &'a [u8]), PipelineError> {
-    let mut script_hash = [0u8; SCRIPT_HASH_SIZE];
-    script_hash.copy_from_slice(take_delta_bytes(
-        data,
-        pos,
-        SCRIPT_HASH_SIZE,
-        path,
-        "script hash",
-    )?);
+    script_hash_size: usize,
+) -> Result<(&'a [u8], &'a [u8]), PipelineError> {
+    let script_hash = take_delta_bytes(data, pos, script_hash_size, path, "script hash")?;
     let body_start = *pos;
 
     let spent = read_delta_varint(data, pos, path)?;
