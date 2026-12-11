@@ -270,12 +270,16 @@ python3 scripts/test-snapshot-intermediates.py -v
 ## DB V3 (`DB_SCHEMA=3`)
 
 `DB_SCHEMA=3` builds the DB V3 format of BitcoinPIR `docs/DB_V3_DESIGN.md`
-from the same snapshot input. The default, `DB_SCHEMA=2`, is the pipeline
-described above; its stages, flags and output bytes are unchanged.
+from the same snapshot inputs, as a snapshot or as a delta. The default,
+`DB_SCHEMA=2`, is the pipeline described above; its stages, flags and output
+bytes are unchanged.
 
 ```bash
 # With the usual SNAPSHOT / EXPECTED_MUHASH / NETWORK_MAGIC / ANCHOR_HEIGHT:
 DB_SCHEMA=3 scripts/build-snapshot-database.sh
+# With the usual FROM_* / TO_* snapshots, MuHashes and heights:
+DB_SCHEMA=3 scripts/build-delta-database.sh
+# Snapshot and delta on the committed fixture:
 DB_SCHEMA=3 scripts/local-regtest-e2e.sh
 ```
 
@@ -285,6 +289,7 @@ What changes in the files:
 | --- | --- | --- |
 | Script key | `HASH160(scriptPubKey)`, 20 bytes | `SHA-256(scriptPubKey)`, 32 bytes |
 | Flat UTXO record | 68 bytes | 80 bytes |
+| Grouped delta | 20-byte key per script | 32-byte key per script |
 | INDEX record / Onion INDEX record | 25 / 27 bytes | 37 / 39 bytes |
 | INDEX slot tag | `splitmix64` of the key | first 8 bytes of a keyed SHA-256 (`BitcoinPIR/tag/v3`) |
 | Table header magic | legacy | legacy XOR `0x3_0000_0000` (snapshot), `0x4_0000_0000` (delta) |
@@ -293,8 +298,8 @@ What changes in the files:
 | `[direct_oram]` in `server-db/MANIFEST.toml` | version 1 | version 2, `script_hash_len = 32` |
 | Root payload / evidence | `BuildParamsV2`, BuildEvidence v2 | `BuildParamsV3`, BuildEvidence v3 |
 
-A DB V3 build is a native full build: `ROOTS_ONLY=1` and
-`BUILD_EVIDENCE_VERSION=1` or `2` are refused, and `build.env` records
+A DB V3 build, snapshot or delta, is a native full build: `ROOTS_ONLY=1`
+and `BUILD_EVIDENCE_VERSION=1` or `2` are refused, and `build.env` records
 `db_schema=3`. `PRUNE_INTERMEDIATES=1` and
 `scripts/rebuild-snapshot-intermediates.py` work as for DB V2. The measured
 UKI has no DB V3 mode: it accepts the three `MODE` values listed above and
@@ -304,12 +309,16 @@ Every stage whose output depends on the key width takes `--schema-v3`
 (`materialize-utxo-set`, `build-utxo-chunks`, `build-index-cuckoo`,
 `build-chunk-cuckoo`, `build-bucket-merkle`, `build-onion-pack`,
 `build-onion-index-cuckoo`, `build-onion-data-cuckoo`,
-`build-onion-merkle`); the payload and the evidence are written by
-`build-root-bundle-payload-v3` and `write-build-evidence-v3`. The two
-schemas cannot be mixed by accident:
+`build-onion-merkle`, and for a delta `build-grouped-delta`,
+`build-delta-chunks`, `build-delta-onion-pack`); the payload and the
+evidence are written by `build-root-bundle-payload-v3` and
+`write-build-evidence-v3`, or `build-delta-root-bundle-payload-v3` and
+`write-delta-build-evidence-v3`. The two schemas cannot be mixed by
+accident:
 
 - A DB V3 record file is installed with a `<file>.schema` marker (`3\n`)
-  beside it: `utxo_set.bin`, `utxo_chunks_index_nodust.bin`,
+  beside it: `utxo_set.bin` (`from_utxo_set.bin` and `to_utxo_set.bin` in a
+  delta), `delta_grouped.bin`, `utxo_chunks_index_nodust.bin`,
   `onion_index.bin`. A DB V2 stage refuses a marked input and a DB V3 stage
   an unmarked one. Chunks and packed entries go by the marker of their
   INDEX records, cuckoo tables by their header magic.
@@ -322,7 +331,7 @@ schemas cannot be mixed by accident:
 `onion_index_bins.bin` and `onion_packed_entries.bin` in place. It first
 requires every path area to be zero, so it runs once per build, and the two
 files have their final bytes only after it. The wrapper therefore hashes,
-links and stages them after step 09 only. A DB V3 `server-db/` holds no
+links and stages them after step 09 only (step 12 of a delta). A DB V3 `server-db/` holds no
 `onion_*_bin_hashes.bin` and no `merkle_onion_sib_rows_*.bin`.
 
 ### Agreement with the BitcoinPIR reference
@@ -346,6 +355,17 @@ whales and multi-level trees, and on mainnet height 976083:
 - BitcoinPIR's verifiers (`BuildEvidenceV3`, `BuildParamsV3`,
   `onion_merkle_v3::verify_path`, `DbManifest::load_and_verify` and
   `bpir-admin db-proof verify`) accept the output.
+
+A delta has one more difference. The reference derives its grouped delta
+from block files (`delta_gen_0`) and writes the scripts in `HashMap` order;
+this builder derives it from the two snapshots and writes them sorted by
+script key, as it does for DB V2. Given this builder's grouped delta, the
+reference delta tools (`delta_gen_1`, `delta_gen_1_onion`, then the cuckoo
+and Merkle stages) write the same chunk, INDEX, DPF and OnionPIR files byte
+for byte, on the regtest-derived delta and on a synthetic delta with
+too-large scripts and an Onion whale. The grouped delta itself was checked
+against an independent set-diff of the two flat files, not against the
+reference. No mainnet delta was built.
 
 `scripts/local-regtest-e2e-v3.sh` pins these values for the committed
 fixture.
