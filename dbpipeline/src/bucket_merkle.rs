@@ -18,13 +18,14 @@ impl Input {
         slots: usize,
         hashes: usize,
         slot_size: usize,
+        schema: Schema,
     ) -> Result<Self, PipelineError> {
         let mut file = File::open(path)?;
         let mut header = Vec::new();
         (&mut file)
             .take((header_size + DELTA_ANCHOR_BYTES) as u64)
             .read_to_end(&mut header)?;
-        let meta = parse_cuckoo_meta(path, &header, magic, header_size, k, slots, hashes)?;
+        let meta = parse_cuckoo_meta(path, &header, magic, header_size, k, slots, hashes, schema)?;
         let bin_size = slots * slot_size;
         validate_cuckoo_body(path, file.metadata()?.len() as usize, &meta, k, bin_size)?;
         file.seek(SeekFrom::Start(meta.header_size as u64))?;
