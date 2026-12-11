@@ -28,8 +28,11 @@ one.
 The encoding is 102 bytes. After `merkle_hash_bytes` come
 `in_bin_merkle_levels` (8: every OnionPIR bin ends in 256 bytes of binary
 Merkle siblings; V2 has a zero pad there) and the Onion `merkle_arity` (2), and
-`index_slots_per_bin` is `(onion_entry_size - 256) / 23`. The builder has not
-produced a V3 BuildEvidence, so the earlier 100-byte form binds nothing.
+`index_slots_per_bin` is `(onion_entry_size - 256) / 15`. The fingerprint tag
+is 8 bytes (a keyed SHA-256 over the seed and the script key), so the INDEX
+slots are 13 bytes and the Onion INDEX slots 15, as in V2. The builder has not
+produced a V3 BuildEvidence, so the earlier forms of this encoding (100 bytes;
+102 bytes with a 16-byte tag) bind nothing.
 
 The V3 preimage and hash vectors in `tests/golden_vectors.rs` are shared with
 the BitcoinPIR repository (`vendor/rootbundle`, `pir-db-attest` and the web
