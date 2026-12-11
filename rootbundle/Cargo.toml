@@ -1,6 +1,6 @@
 [package]
 name = "rootbundle"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 description = "Canonical root-bundle payload: binds PIR Merkle roots to a chain anchor + muhash (optional Ed25519 wrapper)"
