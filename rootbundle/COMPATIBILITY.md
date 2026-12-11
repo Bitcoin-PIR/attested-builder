@@ -34,6 +34,9 @@ slots are 13 bytes and the Onion INDEX slots 15, as in V2. The builder has not
 produced a V3 BuildEvidence, so the earlier forms of this encoding (100 bytes;
 102 bytes with a 16-byte tag) bind nothing.
 
+`rootbundle-v0.2.0` is the first tag with this encoding (`v0.1.0` has no
+`BuildParamsV3`).
+
 The V3 preimage and hash vectors in `tests/golden_vectors.rs` are shared with
 the BitcoinPIR repository (`vendor/rootbundle`, `pir-db-attest` and the web
 verifier assert the same bytes). The V3 seed vectors in `src/lib.rs` equal
