@@ -37,5 +37,7 @@ jobs:
         run: |
           bash scripts/local-regtest-e2e.sh
           ONION_ENTRY_SIZE=3328 bash scripts/local-regtest-e2e.sh
+      - name: DB V3 regtest E2E pipeline (golden files of the reference build)
+        run: DB_SCHEMA=3 bash scripts/local-regtest-e2e.sh
       - name: Snapshot pruning, rebuild, staging, and >4 GiB BusyBox stat tests
         run: BIN="$PWD/target/debug/pir-attested-builder" python3 scripts/test-snapshot-intermediates.py
