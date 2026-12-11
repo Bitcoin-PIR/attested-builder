@@ -370,6 +370,25 @@ reference. No mainnet delta was built.
 `scripts/local-regtest-e2e-v3.sh` pins these values for the committed
 fixture.
 
+### DB V3 resources
+
+Measured on mainnet height 976083 (the snapshot of the disk-budget table
+above, `ONION_ENTRY_SIZE=7680`, `PRUNE_INTERMEDIATES=0`, evidence v3, no TEE
+quote) on the same machine, the output on an external volume, sampled every
+15 seconds, hardlinks counted once:
+
+| | Output | With the snapshot |
+| --- | ---: | ---: |
+| Peak (step 06, Onion packing) | 51.85 GB | 61.16 GB |
+| Retained at the end | 45.01 GB | 54.33 GB |
+
+The run took 2,148 seconds, 1,533 of them in step 01, with a peak resident
+set of 4.41 GB. The retained output includes `utxo_set.bin` (13.06 GB,
+80-byte records) and `onion_index.bin` (2.14 GB), which
+`PRUNE_INTERMEDIATES=1` releases; a pruned DB V3 build was not measured at
+this height. `server-db/` is 24.45 GB and the Direct ORAM inputs 5.34 GB,
+both hardlinks of files counted above.
+
 ## Commands
 
 ```bash
