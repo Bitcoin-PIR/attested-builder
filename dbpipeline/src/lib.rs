@@ -21,8 +21,12 @@ mod cuckoo;
 mod delta;
 mod external_sort;
 mod grouping;
+mod onion_v3;
 mod schema;
 
+pub use onion_v3::{
+    build_onion_merkle_v3, inspect_full_build_onion_layout_v3, OnionMerkleV3BuildReport,
+};
 pub use schema::{
     record_schema_marker, refuse_stale_schema_marker, require_schema_marker, schema_marker_path,
     Schema, ANCHOR_MAGIC_V3_DELTA_XOR, ANCHOR_MAGIC_V3_SNAPSHOT_XOR, FLAT_UTXO_ENTRY_SIZE_V3,
@@ -817,7 +821,7 @@ pub fn build_onion_pack(
 }
 
 /// [`build_onion_pack`] for either DB schema. A DB V3 packed entry keeps its
-/// last 256 bytes zero for the Merkle path the in-bin Merkle stage writes,
+/// last 256 bytes zero for the Merkle path [`build_onion_merkle_v3`] writes,
 /// and its Onion INDEX records are 39 bytes and marked.
 pub fn build_onion_pack_with_schema(
     flat_utxo_path: impl AsRef<Path>,
@@ -896,7 +900,8 @@ pub fn build_onion_data_cuckoo(
 /// [`build_onion_data_cuckoo`] for either DB schema. The packed entries carry
 /// no script key: the Onion INDEX records written beside them by the packing
 /// stage do, and their marker is the one checked. DB V3 writes no bin hashes:
-/// its CHUNK Merkle tree is over the packed entries.
+/// its CHUNK Merkle tree is over the packed entries
+/// ([`build_onion_merkle_v3`]).
 pub fn build_onion_data_cuckoo_with_schema(
     packed_path: impl AsRef<Path>,
     out_dir: impl AsRef<Path>,
@@ -4061,8 +4066,8 @@ fn onion_index_script_hash(schema: Schema, index_data: &[u8], idx: u32) -> &[u8]
 
 /// Write every bin as `options.entry_size` bytes, group after group, and, in
 /// DB V2, the SHA-256 of each as its Merkle leaf. A DB V3 bin has its slots
-/// in the payload and its last 256 bytes zero until the in-bin Merkle
-/// stage writes the path there; its leaf binds the bin's
+/// in the payload and its last 256 bytes zero until
+/// [`build_onion_merkle_v3`] writes the path there; its leaf binds the bin's
 /// position and is computed then. `tags_v3` are the DB V3 tags by record.
 #[allow(clippy::too_many_arguments)]
 fn write_onion_index_bins_and_hashes(
