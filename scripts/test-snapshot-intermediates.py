@@ -23,6 +23,12 @@ RAW_ONION = ("onion_packed_entries.bin", "onion_index_bins.bin", "onion_chunk_cu
              "onion_index_meta.bin", "merkle_onion_tree_tops.bin", *SIBLING_ROWS)
 NTT_FORM = ("onion_shared_ntt.bin", "onion_index_all.bin",
             "merkle_onion_sib_index.bin", "merkle_onion_sib_data.bin")
+# DB V3 (DB_SCHEMA=3): the Merkle paths are in the bins, so a build has none
+# of the DB V2 leaf-hash and sibling-row files.
+V3_RAW_ONION = ("onion_packed_entries.bin", "onion_index_bins.bin", "onion_chunk_cuckoo.bin",
+                "onion_index_meta.bin", "merkle_onion_tree_tops.bin", "merkle_onion_roots.bin",
+                "merkle_onion_root.bin")
+V2_ONLY_ONION = ("onion_index_bin_hashes.bin", "onion_data_bin_hashes.bin", *SIBLING_ROWS)
 
 
 def digest(path):
@@ -58,6 +64,38 @@ if command == os.environ.get("FAIL_COMMAND"):
 os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
 ''')
         self.wrapper.chmod(0o755)
+        # The same lifecycle assertions for the DB V3 commands: the in-bin
+        # Merkle step is the last writer of the two Onion tables, so nothing
+        # may have staged them before it.
+        self.wrapper_v3 = self.work / "builder-wrapper-v3"
+        self.wrapper_v3.write_text(f'''#!{sys.executable}
+import os, sys
+from pathlib import Path
+out = Path(os.environ["OUT_DIR"])
+command = sys.argv[1]
+prune = os.environ["PRUNE_INTERMEDIATES"] == "1"
+if command not in ("build-root-bundle-payload-v3", "write-build-evidence-v3", "write-tee-report-data"):
+    assert "--schema-v3" in sys.argv, sys.argv
+if command == "build-onion-data-cuckoo":
+    assert (out / "utxo_set.bin").exists() != prune
+    assert (out / "utxo_set.bin.schema").exists() != prune
+if command == "build-onion-merkle":
+    assert not (out / "server-db").exists()
+    assert not (out / "oram-direct-inputs").exists()
+if command == "build-root-bundle-payload-v3":
+    assert (out / "onion_index.bin").exists()
+    assert (out / "onion_index.bin.schema").exists()
+    assert (out / "server-db" / "onion_packed_entries.bin").exists()
+if command == "write-build-evidence-v3":
+    assert (out / "onion_index.bin").exists() != prune
+    assert (out / "onion_index.bin.schema").exists() != prune
+    assert (out / "onion_packed_entries.bin").exists()
+    assert (out / "onion_index_bins.bin").exists()
+if command == os.environ.get("FAIL_COMMAND"):
+    sys.exit(70)
+os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
+''')
+        self.wrapper_v3.chmod(0o755)
 
     def run_command(self, args, label, env=None, success=True):
         log = self.work / f"{label}.log"
@@ -69,7 +107,7 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
         else:
             self.assertNotEqual(result.returncode, 0)
 
-    def build(self, label, prune, fail="", extra_env=None):
+    def build(self, label, prune, fail="", extra_env=None, schema=2):
         out = self.work / label
         env = os.environ.copy()
         for key in ("BUILDER_KEY", "TRUSTED_PUBKEYS", "REFERENCE_DATABASE_MANIFEST", "REFERENCE_ALL_ARTIFACTS_MANIFEST"):
@@ -87,6 +125,9 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
             "BUILDER_GIT_COMMIT": "local-lifecycle-test", "FAIL_COMMAND": fail,
         })
         env.pop("RUN_ONION_FFI", None)
+        env.pop("DB_SCHEMA", None)
+        if schema == 3:
+            env.update({"DB_SCHEMA": "3", "BUILD_EVIDENCE_VERSION": "3", "BIN": str(self.wrapper_v3)})
         env.update(extra_env or {})
         self.run_command(["bash", REPO / "scripts/build-snapshot-database.sh"], label, env,
                          success=not (fail or extra_env))
@@ -152,6 +193,90 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
         rejected = self.work / "rejected"
         self.run_command([sys.executable, rebuild, bad, rejected, "--builder", BUILDER, "--kind", "flat"], "reject-hash", success=False)
         self.assertFalse(rejected.exists())
+
+    def test_full_v3_pruning_preserves_payload_serving_files_and_rebuilds(self):
+        keep = self.build("v3-keep", False, schema=3)
+        pruned = self.build("v3-pruned", True, schema=3)
+        self.assertEqual((keep / "root-bundle-payload.bin").read_bytes(), (pruned / "root-bundle-payload.bin").read_bytes())
+        for folder in ("server-db", "oram-direct-inputs"):
+            self.assertEqual(sorted(p.name for p in (keep / folder).iterdir()),
+                             sorted(p.name for p in (pruned / folder).iterdir()))
+            for old in (keep / folder).iterdir():
+                self.assertEqual(old.read_bytes(), (pruned / folder / old.name).read_bytes(), old.name)
+        for manifest in ("database.manifest.sha256", "all-artifacts.manifest.sha256"):
+            listed = set()
+            for line in (pruned / manifest).read_text().splitlines():
+                expected, name = line.split(None, 1)
+                self.assertEqual(digest(pruned / name), expected, name)
+                listed.add(name)
+            # A marker is pruned with the records it describes.
+            self.assertNotIn("utxo_set.bin.schema", listed)
+            self.assertNotIn("onion_index.bin.schema", listed)
+            self.assertIn("utxo_chunks_index_nodust.bin.schema", listed)
+        ledger = {}
+        for line in (pruned / "pruned-intermediates.tsv").read_text().splitlines():
+            name, size, sha, after = line.split("\t")
+            self.assertFalse((pruned / name).exists())
+            self.assertFalse((pruned / f"{name}.schema").exists())
+            self.assertEqual((keep / f"{name}.schema").read_bytes(), b"3\n")
+            self.assertEqual((keep / name).stat().st_size, int(size))
+            self.assertEqual(digest(keep / name), sha)
+            ledger[name] = after
+        self.assertEqual(ledger, {"utxo_set.bin": "06-build-onion-pack",
+                                  "onion_index.bin": "11-build-root-bundle-payload"})
+        # 80-byte flat records and 39-byte Onion INDEX records.
+        self.assertEqual((keep / "utxo_set.bin").stat().st_size, 115 * 80)
+        self.assertEqual((keep / "onion_index.bin").stat().st_size, 9 * 39)
+        for output in (keep, pruned):
+            manifest = (output / "server-db/MANIFEST.toml").read_text()
+            for name in V3_RAW_ONION:
+                self.assertEqual((output / name).read_bytes(), (output / "server-db" / name).read_bytes(), name)
+                self.assertIn(f'"{name}" = "', manifest)
+            self.assertIn("[direct_oram]\nversion = 2\nscript_hash_len = 32\n", manifest)
+            listed = manifest + (output / "all-artifacts.manifest.sha256").read_text()
+            for name in (*V2_ONLY_ONION, *NTT_FORM):
+                self.assertFalse((output / name).exists(), name)
+                self.assertFalse((output / "server-db" / name).exists(), name)
+                self.assertNotIn(name, listed)
+        self.run_command([BUILDER, "verify-build-evidence", pruned / "build-evidence.bin",
+                          "--snapshot", FIXTURE, "--builder-bin", self.wrapper_v3,
+                          "--payload", pruned / "root-bundle-payload.bin",
+                          "--database-manifest", pruned / "database.manifest.sha256",
+                          "--all-artifacts-manifest", pruned / "all-artifacts.manifest.sha256",
+                          "--server-db-manifest", pruned / "server-db/MANIFEST.toml",
+                          "--expected-muhash", MUHASH, "--expected-anchor-height", "111"], "v3-verify")
+        self.assertIn("evidence_version=3", (self.work / "v3-verify.log").read_text())
+        restore = self.work / "v3-restore"
+        rebuild = REPO / "scripts/rebuild-snapshot-intermediates.py"
+        self.run_command([sys.executable, rebuild, pruned, restore, "--builder", BUILDER], "v3-rebuild")
+        self.assertEqual(set(p.name for p in restore.iterdir()),
+                         {*PRUNED, *(f"{name}.schema" for name in PRUNED), "rebuild-report.json"})
+        for name in PRUNED:
+            self.assertEqual((keep / name).read_bytes(), (restore / name).read_bytes())
+            self.assertEqual((restore / f"{name}.schema").read_bytes(), b"3\n")
+            self.assertFalse((pruned / name).exists())
+        # The ledger hash is of the DB V3 file: the DB V2 stages cannot satisfy it.
+        v2_config = self.work / "v3-ledger-v2-config"
+        v2_config.mkdir()
+        (v2_config / "build.env").write_text("".join(
+            line + "\n" for line in (pruned / "build.env").read_text().splitlines() if line != "db_schema=3"))
+        shutil.copyfile(pruned / "pruned-intermediates.tsv", v2_config / "pruned-intermediates.tsv")
+        rejected = self.work / "v3-rejected"
+        self.run_command([sys.executable, rebuild, v2_config, rejected, "--builder", BUILDER, "--kind", "flat"],
+                         "v3-reject-schema", success=False)
+        self.assertFalse(rejected.exists())
+
+    def test_failed_v3_merkle_leaves_nothing_staged(self):
+        failed = self.build("v3-failed-merkle", True, "build-onion-merkle", schema=3)
+        self.assertFalse((failed / "server-db").exists())
+        self.assertFalse((failed / "root-bundle-payload.bin").exists())
+        self.assertFalse((failed / "build-evidence.bin").exists())
+        self.assertFalse((failed / "merkle_onion_root.bin").exists())
+        failed_payload = self.build("v3-failed-payload", True, "build-root-bundle-payload-v3", schema=3)
+        self.assertFalse((failed_payload / "utxo_set.bin").exists())
+        self.assertTrue((failed_payload / "onion_index.bin").is_file())
+        self.assertTrue((failed_payload / "onion_index.bin.schema").is_file())
+        self.assertFalse((failed_payload / "build-evidence.bin").exists())
 
     def test_failed_consumers_keep_their_inputs(self):
         failed_pack = self.build("failed-pack", True, "build-onion-pack")

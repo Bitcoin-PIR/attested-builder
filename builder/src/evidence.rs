@@ -11,8 +11,14 @@ const EVIDENCE_V1_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/v
 const EVIDENCE_V2_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/v2\0";
 const REPORT_DATA_V1_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/report-data/v1\0";
 const REPORT_DATA_V2_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/report-data/v2\0";
+const EVIDENCE_V3_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/v3\0";
+const REPORT_DATA_V3_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/report-data/v3\0";
 const EVIDENCE_VERSION_V1: u16 = 1;
 const EVIDENCE_VERSION_V2: u16 = 2;
+/// DB V3 evidence: the V2 encoding under version 3 and its own digest
+/// domains. Its `params_hash` is the DB V3 one, and its Onion dimensions are
+/// those of the in-bin Merkle layout (`pir_db_attest::OnionQueryLayoutV2::v3`).
+const EVIDENCE_VERSION_V3: u16 = 3;
 const MAX_STRING_LEN: usize = 4096;
 const MAX_MEASUREMENT_LEN: usize = 4096;
 const SEV_SNP_REPORT_DATA_OFFSET: usize = 0x50;
@@ -73,7 +79,10 @@ impl BuildEvidence {
         }
 
         let mut out = Vec::with_capacity(512 + self.tee_image_measurement.len());
-        if self.version != EVIDENCE_VERSION_V1 && self.version != EVIDENCE_VERSION_V2 {
+        if !matches!(
+            self.version,
+            EVIDENCE_VERSION_V1 | EVIDENCE_VERSION_V2 | EVIDENCE_VERSION_V3
+        ) {
             return Err(format!("unsupported evidence version: {}", self.version));
         }
         put_u16(&mut out, self.version);
@@ -108,10 +117,19 @@ impl BuildEvidence {
         put_arr(&mut out, &self.database_manifest_sha256);
         put_arr(&mut out, &self.all_artifacts_manifest_sha256);
         put_arr(&mut out, &self.server_db_manifest_sha256);
-        if self.version == EVIDENCE_VERSION_V2 {
+        if self.version >= EVIDENCE_VERSION_V2 {
             let layout = self
                 .onion_layout_v2
                 .ok_or("v2 evidence missing Onion layout")?;
+            if self.version == EVIDENCE_VERSION_V3 {
+                validate_v3_onion_layout(self.onion_entry_size, &layout)?;
+                if self.evidence_mode != 0
+                    || self.predecessor_evidence_sha256.is_some()
+                    || self.predecessor_report_sha256.is_some()
+                {
+                    return Err("v3 evidence is full-build only and has no predecessor".into());
+                }
+            }
             if self.evidence_mode == 1
                 && (self.predecessor_evidence_sha256.is_none()
                     || self.predecessor_report_sha256.is_none())
@@ -146,7 +164,10 @@ impl BuildEvidence {
     fn decode(bytes: &[u8]) -> Result<Self, String> {
         let cur = &mut &bytes[..];
         let version = take_u16(cur, "version")?;
-        if version != EVIDENCE_VERSION_V1 && version != EVIDENCE_VERSION_V2 {
+        if !matches!(
+            version,
+            EVIDENCE_VERSION_V1 | EVIDENCE_VERSION_V2 | EVIDENCE_VERSION_V3
+        ) {
             return Err(format!("unsupported evidence version: {version}"));
         }
         let builder_git_commit = take_string(cur, "builder_git_commit")?;
@@ -183,7 +204,7 @@ impl BuildEvidence {
             predecessor_evidence_sha256,
             predecessor_report_sha256,
             onion_layout_v2,
-        ) = if version == EVIDENCE_VERSION_V2 {
+        ) = if version >= EVIDENCE_VERSION_V2 {
             let evidence_mode = take_u8(cur, "evidence_mode")?;
             if evidence_mode > 1 {
                 return Err(format!("unknown evidence mode: {evidence_mode}"));
@@ -208,6 +229,12 @@ impl BuildEvidence {
                     "reattest_existing evidence requires predecessor evidence and report digests"
                         .into(),
                 );
+            }
+            if version == EVIDENCE_VERSION_V3 {
+                validate_v3_onion_layout(onion_entry_size, &layout)?;
+                if evidence_mode != 0 || predecessor.is_some() || predecessor_report.is_some() {
+                    return Err("v3 evidence is full-build only and has no predecessor".into());
+                }
             }
             (evidence_mode, predecessor, predecessor_report, Some(layout))
         } else {
@@ -392,6 +419,31 @@ pub fn write_build_evidence_v2(
     )
 }
 
+/// Emit evidence v3 for a DB V3 snapshot built in this invocation.
+pub fn write_build_evidence_v3(
+    out_dir: &str,
+    snapshot: &str,
+    core_version: &str,
+    builder_git_commit: &str,
+    builder_binary: &str,
+    tee_platform: &str,
+    tee_image_measurement_hex_or_none: &str,
+    out_evidence: &str,
+) -> ExitCode {
+    write_full_build_evidence(
+        out_dir,
+        snapshot,
+        core_version,
+        builder_git_commit,
+        builder_binary,
+        tee_platform,
+        tee_image_measurement_hex_or_none,
+        out_evidence,
+        rootbundle::BuildKind::Snapshot,
+        EVIDENCE_VERSION_V3,
+    )
+}
+
 pub fn write_delta_build_evidence_v2(
     out_dir: &str,
     to_snapshot: &str,
@@ -415,6 +467,31 @@ pub fn write_delta_build_evidence_v2(
     )
 }
 
+/// Emit evidence v3 for a DB V3 delta built in this invocation.
+pub fn write_delta_build_evidence_v3(
+    out_dir: &str,
+    to_snapshot: &str,
+    core_version: &str,
+    builder_git_commit: &str,
+    builder_binary: &str,
+    tee_platform: &str,
+    tee_image_measurement_hex_or_none: &str,
+    out_evidence: &str,
+) -> ExitCode {
+    write_full_build_evidence(
+        out_dir,
+        to_snapshot,
+        core_version,
+        builder_git_commit,
+        builder_binary,
+        tee_platform,
+        tee_image_measurement_hex_or_none,
+        out_evidence,
+        rootbundle::BuildKind::Delta,
+        EVIDENCE_VERSION_V3,
+    )
+}
+
 fn write_full_build_evidence_v2(
     out_dir: &str,
     snapshot: &str,
@@ -426,6 +503,37 @@ fn write_full_build_evidence_v2(
     out_evidence: &str,
     expected_build_kind: rootbundle::BuildKind,
 ) -> ExitCode {
+    write_full_build_evidence(
+        out_dir,
+        snapshot,
+        core_version,
+        builder_git_commit,
+        builder_binary,
+        tee_platform,
+        tee_image_measurement_hex_or_none,
+        out_evidence,
+        expected_build_kind,
+        EVIDENCE_VERSION_V2,
+    )
+}
+
+/// Evidence of a database built in this invocation: version 2 for a DB V2
+/// build, version 3 for a DB V3 one. The version selects the scanner, the
+/// seed domain and the build-params hash the payload must carry.
+#[allow(clippy::too_many_arguments)]
+fn write_full_build_evidence(
+    out_dir: &str,
+    snapshot: &str,
+    core_version: &str,
+    builder_git_commit: &str,
+    builder_binary: &str,
+    tee_platform: &str,
+    tee_image_measurement_hex_or_none: &str,
+    out_evidence: &str,
+    expected_build_kind: rootbundle::BuildKind,
+    evidence_version: u16,
+) -> ExitCode {
+    let schema = evidence_schema(evidence_version);
     let result = (|| {
         let out_dir = Path::new(out_dir);
         let snapshot = Path::new(snapshot);
@@ -438,16 +546,15 @@ fn write_full_build_evidence_v2(
             .map_err(|e| format!("failed to decode {}: {e}", payload_path.display()))?;
         if payload.build_kind != expected_build_kind {
             return Err(format!(
-                "full-build v2 evidence expected {}, got {}",
+                "full-build v{evidence_version} evidence expected {}, got {}",
                 build_kind_label(expected_build_kind),
                 build_kind_label(payload.build_kind)
             ));
         }
 
-        let layout = dbpipeline::inspect_full_build_onion_layout_v2(out_dir)
-            .map_err(|e| format!("final Onion layout check failed: {e}"))?;
+        let layout = crate::root_payload::inspect_full_build_onion_layout(out_dir, schema)?;
         let layout_fields = BuildEvidence {
-            version: EVIDENCE_VERSION_V2,
+            version: evidence_version,
             builder_git_commit: String::new(),
             builder_binary_sha256: [0u8; 32],
             tee_platform: String::new(),
@@ -491,19 +598,25 @@ fn write_full_build_evidence_v2(
         }
         verify_layout_anchor_and_seeds(&layout_fields, &layout)
             .map_err(|e| format!("final Onion anchor/seed check failed: {e}"))?;
-        let params = rootbundle::BuildParamsV2::current_snapshot(
+        if schema == dbpipeline::Schema::V3 {
+            crate::root_payload::verify_dpf_tables(
+                out_dir,
+                schema,
+                layout_fields.index_bins_per_table,
+                layout_fields.chunk_bins_per_table,
+                &layout,
+            )?;
+        }
+        let (_, params_hash) = crate::root_payload::typed_params_hash(
+            schema,
             layout_fields.index_bins_per_table,
             layout_fields.chunk_bins_per_table,
-            layout.entry_size,
-            layout.total_packed_entries,
-            layout.index_bins_per_table,
-            layout.chunk_bins_per_table,
+            &layout,
         );
-        if payload.params_hash != params.params_hash() {
-            return Err(
-                "root-bundle payload does not contain the canonical full-build v2 params hash"
-                    .into(),
-            );
+        if payload.params_hash != params_hash {
+            return Err(format!(
+                "root-bundle payload does not contain the canonical full-build v{evidence_version} params hash"
+            ));
         }
 
         let (snapshot_sha256, snapshot_bytes) = sha256_file(snapshot)?;
@@ -525,7 +638,7 @@ fn write_full_build_evidence_v2(
             return Err("root-bundle payload Onion root disagrees with scanner".into());
         }
         let evidence = BuildEvidence {
-            version: EVIDENCE_VERSION_V2,
+            version: evidence_version,
             builder_git_commit: builder_git_commit.to_owned(),
             builder_binary_sha256,
             tee_platform: tee_platform.to_owned(),
@@ -543,7 +656,7 @@ fn write_full_build_evidence_v2(
             utxo_muhash: payload.utxo_muhash,
             dust_threshold_sats: payload.dust_threshold_sats,
             max_utxos_per_spk: payload.max_utxos_per_spk,
-            params_hash: params.params_hash(),
+            params_hash,
             index_bins_per_table: layout_fields.index_bins_per_table,
             chunk_bins_per_table: layout_fields.chunk_bins_per_table,
             onion_entry_size: layout.entry_size,
@@ -845,10 +958,11 @@ fn verify_layout_anchor_and_seeds(
     evidence: &BuildEvidence,
     layout: &dbpipeline::ExistingOnionLayoutV2,
 ) -> Result<(), String> {
+    let schema = evidence_schema(evidence.version);
     let (anchor, index_master, chunk_master, index_tag) = match evidence.build_kind {
         rootbundle::BuildKind::Snapshot => {
             let anchor = evidence.anchor.to_bytes().to_vec();
-            let seeds = rootbundle::SnapshotSeeds::derive(&evidence.anchor);
+            let seeds = crate::schema::snapshot_seeds(schema, &evidence.anchor);
             (
                 anchor,
                 seeds.index_master,
@@ -861,7 +975,7 @@ fn verify_layout_anchor_and_seeds(
                 from: evidence.from_anchor,
                 to: evidence.anchor,
             };
-            let seeds = rootbundle::DeltaSeeds::derive(&delta);
+            let seeds = crate::schema::delta_seeds(schema, &delta);
             (
                 delta.to_bytes().to_vec(),
                 seeds.index_master,
@@ -878,6 +992,37 @@ fn verify_layout_anchor_and_seeds(
         || layout.index_tag_seed != index_tag
     {
         return Err("artifact Onion seeds do not match proof-bound chain anchor".into());
+    }
+    Ok(())
+}
+
+/// DB schema an evidence version attests: version 3 is DB V3, the earlier
+/// versions DB V2.
+fn evidence_schema(version: u16) -> dbpipeline::Schema {
+    if version == EVIDENCE_VERSION_V3 {
+        dbpipeline::Schema::V3
+    } else {
+        dbpipeline::Schema::V2
+    }
+}
+
+/// What a verifier's `OnionQueryLayoutV2::v3(..).validate()` requires of the
+/// three dimensions and the bin size: nonzero dimensions, and a bin whose
+/// payload, after the 256-byte Merkle path, holds at least one 15-byte slot
+/// with the slot count fitting its `u16` field.
+fn validate_v3_onion_layout(onion_entry_size: u32, layout: &OnionLayoutV2) -> Result<(), String> {
+    if layout.total_packed_entries == 0
+        || layout.index_bins_per_table == 0
+        || layout.chunk_bins_per_table == 0
+    {
+        return Err("v3 evidence has a zero Onion query dimension".into());
+    }
+    let payload = onion_entry_size.saturating_sub(dbpipeline::ONION_MERKLE_PATH_BYTES as u32);
+    let slots = payload / dbpipeline::ONION_INDEX_SLOT_SIZE as u32;
+    if slots == 0 || slots > u16::MAX as u32 {
+        return Err(format!(
+            "v3 evidence Onion entry size {onion_entry_size} leaves no valid INDEX bin payload"
+        ));
     }
     Ok(())
 }
@@ -1353,6 +1498,7 @@ fn evidence_digest(version: u16, evidence_bytes: &[u8]) -> Result<[u8; 32], Stri
     h.update(match version {
         EVIDENCE_VERSION_V1 => EVIDENCE_V1_DOMAIN,
         EVIDENCE_VERSION_V2 => EVIDENCE_V2_DOMAIN,
+        EVIDENCE_VERSION_V3 => EVIDENCE_V3_DOMAIN,
         _ => return Err(format!("unsupported evidence version: {version}")),
     });
     h.update(evidence_bytes);
@@ -1365,6 +1511,7 @@ fn report_data_for_evidence_bytes(version: u16, evidence_bytes: &[u8]) -> Result
     high.update(match version {
         EVIDENCE_VERSION_V1 => REPORT_DATA_V1_DOMAIN,
         EVIDENCE_VERSION_V2 => REPORT_DATA_V2_DOMAIN,
+        EVIDENCE_VERSION_V3 => REPORT_DATA_V3_DOMAIN,
         _ => return Err(format!("unsupported evidence version: {version}")),
     });
     high.update(evidence_hash);
@@ -1812,6 +1959,120 @@ mod tests {
         let encoded = evidence.encode().unwrap();
         assert_eq!(BuildEvidence::decode(&encoded).unwrap(), evidence);
 
+        let mut trailing = encoded;
+        trailing.push(0);
+        assert!(BuildEvidence::decode(&trailing)
+            .unwrap_err()
+            .contains("trailing"));
+    }
+
+    fn sample_evidence_v3() -> BuildEvidence {
+        let mut evidence = sample_evidence();
+        evidence.version = EVIDENCE_VERSION_V3;
+        evidence.onion_entry_size = 7_680;
+        // The Onion dimensions of the DB V3 mainnet build at height 976,083.
+        evidence.onion_layout_v2 = Some(OnionLayoutV2 {
+            total_packed_entries: 421_405,
+            index_bins_per_table: 4_676,
+            chunk_bins_per_table: 16_909,
+        });
+        evidence
+    }
+
+    /// The bytes, digest and REPORT_DATA the reference verifier
+    /// (`pir-db-attest`, `EVIDENCE_VERSION_V3`) computes for the same fields.
+    #[test]
+    fn v3_evidence_matches_the_reference_encoding_and_domains() {
+        let evidence = sample_evidence_v3();
+        let encoded = evidence.encode().unwrap();
+        assert_eq!(encoded.len(), 562);
+        assert_eq!(&encoded[..2], &3u16.to_le_bytes());
+        assert_eq!(
+            hex::encode(sha256_bytes(&encoded)),
+            "4c2c76b1908631cffe47e66ecb81b0c572b1065a95cccb68431572475cc9fbc0"
+        );
+        assert_eq!(
+            hex::encode(evidence.evidence_digest().unwrap()),
+            "b1d129841d92b98e155764a897093955450ca52a09e85955a0e7fa7fe1525bdd"
+        );
+        assert_eq!(
+            hex::encode(evidence.report_data().unwrap()),
+            "b1d129841d92b98e155764a897093955450ca52a09e85955a0e7fa7fe1525bdd\
+             7319a6e87ae497a19483517bf185dd031a5dc3ac6670cc3a6b21d7753221e6cf"
+        );
+        assert_eq!(BuildEvidence::decode(&encoded).unwrap(), evidence);
+
+        // Version 3 is the version-2 encoding under its own version number
+        // and digest domains: the same fields attest different things.
+        let mut v2 = evidence.clone();
+        v2.version = EVIDENCE_VERSION_V2;
+        let v2_encoded = v2.encode().unwrap();
+        assert_eq!(v2_encoded[2..], encoded[2..]);
+        assert_ne!(
+            evidence_digest(EVIDENCE_VERSION_V2, &v2_encoded).unwrap(),
+            evidence.evidence_digest().unwrap()
+        );
+        assert_ne!(
+            evidence_digest(EVIDENCE_VERSION_V2, &encoded).unwrap(),
+            evidence_digest(EVIDENCE_VERSION_V3, &encoded).unwrap()
+        );
+        assert_ne!(v2.report_data().unwrap(), evidence.report_data().unwrap());
+        assert_eq!(evidence_schema(3), dbpipeline::Schema::V3);
+        assert_eq!(evidence_schema(2), dbpipeline::Schema::V2);
+        assert_eq!(evidence_schema(1), dbpipeline::Schema::V2);
+    }
+
+    #[test]
+    fn v3_evidence_is_full_build_only_with_a_valid_in_bin_layout() {
+        let evidence = sample_evidence_v3();
+        let encoded = evidence.encode().unwrap();
+
+        // No re-attestation and no predecessor, at encode and at decode.
+        let mut reattest = evidence.clone();
+        reattest.evidence_mode = 1;
+        reattest.predecessor_evidence_sha256 = Some([14u8; 32]);
+        reattest.predecessor_report_sha256 = Some([15u8; 32]);
+        assert!(reattest.encode().unwrap_err().contains("full-build only"));
+        let mut as_v2 = reattest.clone();
+        as_v2.version = EVIDENCE_VERSION_V2;
+        let mut relabeled = as_v2.encode().unwrap();
+        relabeled[..2].copy_from_slice(&3u16.to_le_bytes());
+        assert!(BuildEvidence::decode(&relabeled)
+            .unwrap_err()
+            .contains("full-build only"));
+
+        // The layout a verifier's `OnionQueryLayoutV2::v3(..).validate()`
+        // would refuse is refused here.
+        for change in [
+            (|e: &mut BuildEvidence| e.onion_layout_v2.as_mut().unwrap().total_packed_entries = 0)
+                as fn(&mut BuildEvidence),
+            |e| e.onion_layout_v2.as_mut().unwrap().index_bins_per_table = 0,
+            |e| e.onion_layout_v2.as_mut().unwrap().chunk_bins_per_table = 0,
+            // 256 path bytes and fewer than 15 payload bytes: no slot.
+            |e| e.onion_entry_size = 270,
+            |e| e.onion_entry_size = 0,
+        ] {
+            let mut bad = evidence.clone();
+            change(&mut bad);
+            assert!(bad.encode().is_err());
+            let mut as_v2 = bad.clone();
+            as_v2.version = EVIDENCE_VERSION_V2;
+            let mut relabeled = as_v2.encode().unwrap();
+            relabeled[..2].copy_from_slice(&3u16.to_le_bytes());
+            assert!(BuildEvidence::decode(&relabeled).is_err());
+        }
+        let mut smallest = evidence.clone();
+        smallest.onion_entry_size = 271;
+        assert!(smallest.encode().is_ok());
+
+        let mut missing = evidence.clone();
+        missing.onion_layout_v2 = None;
+        assert!(missing.encode().is_err());
+        let mut unknown = encoded.clone();
+        unknown[..2].copy_from_slice(&4u16.to_le_bytes());
+        assert!(BuildEvidence::decode(&unknown)
+            .unwrap_err()
+            .contains("unsupported evidence version"));
         let mut trailing = encoded;
         trailing.push(0);
         assert!(BuildEvidence::decode(&trailing)

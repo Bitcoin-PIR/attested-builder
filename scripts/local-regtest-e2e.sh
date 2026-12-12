@@ -11,6 +11,13 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
+# DB V3 has its own smoke, with its own golden values.
+case "${DB_SCHEMA:-2}" in
+    2) ;;
+    3) exec "$SCRIPT_DIR/local-regtest-e2e-v3.sh" "$@" ;;
+    *) printf 'error: DB_SCHEMA must be 2 or 3, got: %s\n' "$DB_SCHEMA" >&2; exit 1 ;;
+esac
+
 FIXTURE=${FIXTURE:-"$REPO_ROOT/fixtures/txoutset_regtest_111.dat"}
 EXPECTED_MUHASH=${EXPECTED_MUHASH:-"5b93564046e31a3798231c767eb24e45dd818b77ae022cbe8861e2af9d4a8c09"}
 NETWORK_MAGIC=${NETWORK_MAGIC:-"fabfb5da"}

@@ -41,6 +41,12 @@ def rebuild(source, destination, builder, kind="all", snapshot=None):
     names = sorted(ledger) if kind == "all" else list(KINDS[kind])
     if not names or any(name not in ledger for name in names):
         raise ValueError("requested intermediate is not recorded in the pruning ledger")
+    # A DB V3 build (db_schema=3 in build.env) is regenerated with the DB V3
+    # stages; its records come back with their schema markers.
+    schema = config.get("db_schema", "2")
+    if schema not in ("2", "3"):
+        raise ValueError(f"unsupported db_schema in build.env: {schema}")
+    schema_flag = ["--schema-v3"] if schema == "3" else []
     # A separate destination also keeps the proof-bound source manifests valid.
     if destination.resolve() == source or source in destination.resolve().parents:
         raise ValueError("rebuild destination must be outside the source build directory")
@@ -59,9 +65,11 @@ def rebuild(source, destination, builder, kind="all", snapshot=None):
                         snapshot = Path(config["repo_root"]) / snapshot
                 snapshot = Path(snapshot).resolve()
                 run("materialize-utxo-set", snapshot, config["expected_muhash"],
-                    work / "utxo_set.bin", config["anchor_height"], work / "chain_anchor.bin")
+                    work / "utxo_set.bin", config["anchor_height"], work / "chain_anchor.bin",
+                    *schema_flag)
             if "onion_index.bin" in names:
-                run("build-onion-pack", work / "utxo_set.bin", work, config["onion_entry_size"])
+                run("build-onion-pack", work / "utxo_set.bin", work, config["onion_entry_size"],
+                    *schema_flag)
             if any(name.startswith("merkle_onion_sib_rows_") for name in names):
                 run("build-onion-merkle", source / "onion_index_bin_hashes.bin",
                     source / "onion_data_bin_hashes.bin", work, config["onion_entry_size"])
@@ -73,6 +81,13 @@ def rebuild(source, destination, builder, kind="all", snapshot=None):
             for name in names:
                 # Same-filesystem hardlink avoids a second large copy and
                 # refuses to overwrite a file created by another process.
+                marker = work / f"{name}.schema"
+                if schema == "3":
+                    if marker.read_bytes() != b"3\n":
+                        raise ValueError(f"regenerated intermediate is not marked DB V3: {name}")
+                    os.link(marker, destination / marker.name)
+                elif marker.exists():
+                    raise ValueError(f"regenerated DB V2 intermediate carries a schema marker: {name}")
                 os.link(work / name, destination / name)
             report = {name: ledger[name] for name in names}
             with (destination / "rebuild-report.json").open("x") as out:

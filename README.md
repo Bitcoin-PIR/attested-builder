@@ -267,6 +267,128 @@ cargo build --locked --release -p pir-attested-builder
 python3 scripts/test-snapshot-intermediates.py -v
 ```
 
+## DB V3 (`DB_SCHEMA=3`)
+
+`DB_SCHEMA=3` builds the DB V3 format of BitcoinPIR `docs/DB_V3_DESIGN.md`
+from the same snapshot inputs, as a snapshot or as a delta. The default,
+`DB_SCHEMA=2`, is the pipeline described above; its stages, flags and output
+bytes are unchanged.
+
+```bash
+# With the usual SNAPSHOT / EXPECTED_MUHASH / NETWORK_MAGIC / ANCHOR_HEIGHT:
+DB_SCHEMA=3 scripts/build-snapshot-database.sh
+# With the usual FROM_* / TO_* snapshots, MuHashes and heights:
+DB_SCHEMA=3 scripts/build-delta-database.sh
+# Snapshot and delta on the committed fixture:
+DB_SCHEMA=3 scripts/local-regtest-e2e.sh
+```
+
+What changes in the files:
+
+| | DB V2 | DB V3 |
+| --- | --- | --- |
+| Script key | `HASH160(scriptPubKey)`, 20 bytes | `SHA-256(scriptPubKey)`, 32 bytes |
+| Flat UTXO record | 68 bytes | 80 bytes |
+| Grouped delta | 20-byte key per script | 32-byte key per script |
+| INDEX record / Onion INDEX record | 25 / 27 bytes | 37 / 39 bytes |
+| INDEX slot tag | `splitmix64` of the key | first 8 bytes of a keyed SHA-256 (`BitcoinPIR/tag/v3`) |
+| Table header magic | legacy | legacy XOR `0x3_0000_0000` (snapshot), `0x4_0000_0000` (delta) |
+| Cuckoo seeds | `seed/v1` domain | `seed/v2` domain; an anchor is required |
+| Onion Merkle | bin hashes, sibling rows, tree-tops | 8 sibling hashes in the last 256 bytes of every bin, tree-tops |
+| `[direct_oram]` in `server-db/MANIFEST.toml` | version 1 | version 2, `script_hash_len = 32` |
+| Root payload / evidence | `BuildParamsV2`, BuildEvidence v2 | `BuildParamsV3`, BuildEvidence v3 |
+
+A DB V3 build, snapshot or delta, is a native full build: `ROOTS_ONLY=1`
+and `BUILD_EVIDENCE_VERSION=1` or `2` are refused, and `build.env` records
+`db_schema=3`. `PRUNE_INTERMEDIATES=1` and
+`scripts/rebuild-snapshot-intermediates.py` work as for DB V2. The measured
+UKI has no DB V3 mode: it accepts the three `MODE` values listed above and
+nothing else, so a DB V3 output is not a production candidate yet.
+
+Every stage whose output depends on the key width takes `--schema-v3`
+(`materialize-utxo-set`, `build-utxo-chunks`, `build-index-cuckoo`,
+`build-chunk-cuckoo`, `build-bucket-merkle`, `build-onion-pack`,
+`build-onion-index-cuckoo`, `build-onion-data-cuckoo`,
+`build-onion-merkle`, and for a delta `build-grouped-delta`,
+`build-delta-chunks`, `build-delta-onion-pack`); the payload and the
+evidence are written by `build-root-bundle-payload-v3` and
+`write-build-evidence-v3`, or `build-delta-root-bundle-payload-v3` and
+`write-delta-build-evidence-v3`. The two schemas cannot be mixed by
+accident:
+
+- A DB V3 record file is installed with a `<file>.schema` marker (`3\n`)
+  beside it: `utxo_set.bin` (`from_utxo_set.bin` and `to_utxo_set.bin` in a
+  delta), `delta_grouped.bin`, `utxo_chunks_index_nodust.bin`,
+  `onion_index.bin`. A DB V2 stage refuses a marked input and a DB V3 stage
+  an unmarked one. Chunks and packed entries go by the marker of their
+  INDEX records, cuckoo tables by their header magic.
+- The marker of the Direct ORAM INDEX is staged with it in
+  `oram-direct-inputs/`.
+- `build-root-bundle-payload` (v1) and `-v2` refuse DB V3 tables, and the
+  `-v3` commands refuse DB V2 ones.
+
+`build-onion-merkle --schema-v3` writes the Merkle paths into
+`onion_index_bins.bin` and `onion_packed_entries.bin` in place. It first
+requires every path area to be zero, so it runs once per build, and the two
+files have their final bytes only after it. The wrapper therefore hashes,
+links and stages them after step 09 only (step 12 of a delta). A DB V3 `server-db/` holds no
+`onion_*_bin_hashes.bin` and no `merkle_onion_sib_rows_*.bin`.
+
+### Agreement with the BitcoinPIR reference
+
+The format was checked against the frozen BitcoinPIR DB V3 reference
+binaries (8-byte tag) on the regtest fixture, on synthetic snapshots with
+whales and multi-level trees, and on mainnet height 976083:
+
+- `utxo_set.bin`, the anchor and every OnionPIR file, including
+  `merkle_onion_root.bin`, are byte-identical to the reference build.
+- The reference `gen_1_build_utxo_chunks` writes script groups in the
+  iteration order of a randomly seeded `HashMap`, so its chunk and INDEX
+  files, both DPF cuckoo tables and the bucket Merkle files differ between
+  two of its own runs. This builder writes them in a fixed order
+  (partition, then script key). Its chunk and INDEX files hold the same
+  groups as the reference files, and the reference cuckoo and bucket Merkle
+  tools reproduce its DPF tables and roots byte for byte from them.
+- The reference Onion INDEX cuckoo stops after 5,000 kicks and aborts; this
+  builder tries 10,000 and then retries with more bins, as it does for
+  DB V2. The outputs differ only on inputs the reference cannot build.
+- BitcoinPIR's verifiers (`BuildEvidenceV3`, `BuildParamsV3`,
+  `onion_merkle_v3::verify_path`, `DbManifest::load_and_verify` and
+  `bpir-admin db-proof verify`) accept the output.
+
+A delta has one more difference. The reference derives its grouped delta
+from block files (`delta_gen_0`) and writes the scripts in `HashMap` order;
+this builder derives it from the two snapshots and writes them sorted by
+script key, as it does for DB V2. Given this builder's grouped delta, the
+reference delta tools (`delta_gen_1`, `delta_gen_1_onion`, then the cuckoo
+and Merkle stages) write the same chunk, INDEX, DPF and OnionPIR files byte
+for byte, on the regtest-derived delta and on a synthetic delta with
+too-large scripts and an Onion whale. The grouped delta itself was checked
+against an independent set-diff of the two flat files, not against the
+reference. No mainnet delta was built.
+
+`scripts/local-regtest-e2e-v3.sh` pins these values for the committed
+fixture.
+
+### DB V3 resources
+
+Measured on mainnet height 976083 (the snapshot of the disk-budget table
+above, `ONION_ENTRY_SIZE=7680`, `PRUNE_INTERMEDIATES=0`, evidence v3, no TEE
+quote) on the same machine, the output on an external volume, sampled every
+15 seconds, hardlinks counted once:
+
+| | Output | With the snapshot |
+| --- | ---: | ---: |
+| Peak (step 06, Onion packing) | 51.85 GB | 61.16 GB |
+| Retained at the end | 45.01 GB | 54.33 GB |
+
+The run took 2,148 seconds, 1,533 of them in step 01, with a peak resident
+set of 4.41 GB. The retained output includes `utxo_set.bin` (13.06 GB,
+80-byte records) and `onion_index.bin` (2.14 GB), which
+`PRUNE_INTERMEDIATES=1` releases; a pruned DB V3 build was not measured at
+this height. `server-db/` is 24.45 GB and the Direct ORAM inputs 5.34 GB,
+both hardlinks of files counted above.
+
 ## Commands
 
 ```bash

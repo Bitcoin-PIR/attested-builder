@@ -3,17 +3,26 @@
 use super::*;
 use std::cmp::Ordering;
 use std::fs;
+use std::io::BufRead;
 
 use crate::external_sort::{read_record, reader, writer, Limits, Scratch, Sorter};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v3;
 
 // Numeric sort fields use big endian; the output retains the legacy varints.
-// Outpoint: txid(32), vout(4), input ordinal(8), script hash(20), amount(8).
-type Coin = [u8; 72];
-// Change: script hash(20), spent/new(1), txid(32), vout(4), amount(8).
-type Change = [u8; 65];
+// `K` is the script key width: 20 bytes in DB V2, 32 in DB V3.
+// Outpoint (`COIN` = 52 + K): txid(32), vout(4), input ordinal(8),
+// script hash(K), amount(8).
+// Change (`CHANGE` = K + 45): script hash(K), spent/new(1), txid(32),
+// vout(4), amount(8).
+// Per-script count (K + 16): script hash(K), spent(8), created(8).
+const COIN_V2: usize = 72;
+const CHANGE_V2: usize = 65;
+const COIN_V3: usize = 84;
+const CHANGE_V3: usize = 77;
 
 pub(super) fn build(
     from_path: &Path,
@@ -21,9 +30,32 @@ pub(super) fn build(
     output: &Path,
     options: &DeltaBuildOptions,
 ) -> Result<DeltaBuildReport, PipelineError> {
-    build_with_limits(from_path, to_path, output, options, Limits::default())
+    build_keyed::<SCRIPT_HASH_SIZE, COIN_V2, CHANGE_V2>(
+        from_path,
+        to_path,
+        output,
+        options,
+        Limits::default(),
+    )
 }
 
+pub(super) fn build_v3(
+    from_path: &Path,
+    to_path: &Path,
+    output: &Path,
+    options: &DeltaBuildOptions,
+) -> Result<DeltaBuildReport, PipelineError> {
+    build_keyed::<SCRIPT_HASH_SIZE_V3, COIN_V3, CHANGE_V3>(
+        from_path,
+        to_path,
+        output,
+        options,
+        Limits::default(),
+    )
+}
+
+/// DB V2 form of [`build_keyed`], kept for the differential tests.
+#[cfg(test)]
 fn build_with_limits(
     from_path: &Path,
     to_path: &Path,
@@ -31,17 +63,29 @@ fn build_with_limits(
     options: &DeltaBuildOptions,
     limits: Limits,
 ) -> Result<DeltaBuildReport, PipelineError> {
-    let from_entries = entry_count(from_path)?;
-    let to_entries = entry_count(to_path)?;
+    build_keyed::<SCRIPT_HASH_SIZE, COIN_V2, CHANGE_V2>(from_path, to_path, output, options, limits)
+}
+
+fn build_keyed<const K: usize, const COIN: usize, const CHANGE: usize>(
+    from_path: &Path,
+    to_path: &Path,
+    output: &Path,
+    options: &DeltaBuildOptions,
+    limits: Limits,
+) -> Result<DeltaBuildReport, PipelineError> {
+    assert_eq!(COIN, 52 + K, "outpoint record does not fit the script key");
+    assert_eq!(CHANGE, K + 45, "change record does not fit the script key");
+    let from_entries = entry_count::<K>(from_path)?;
+    let to_entries = entry_count::<K>(to_path)?;
     let scratch = Scratch::new(output)?;
-    let from_sorted = sort_snapshot(from_path, &scratch.0, "from", limits)?;
-    let to_sorted = sort_snapshot(to_path, &scratch.0, "to", limits)?;
+    let from_sorted = sort_snapshot::<K, COIN>(from_path, &scratch.0, "from", limits)?;
+    let to_sorted = sort_snapshot::<K, COIN>(to_path, &scratch.0, "to", limits)?;
     let mut from = reader(&from_sorted)?;
     let mut to = reader(&to_sorted)?;
     let mut previous_from = None;
-    let mut a = next_from(&mut from, &mut previous_from, from_path)?;
-    let mut b = read_record::<72>(&mut to)?;
-    let mut changes = Sorter::<65>::new(&scratch.0, "changes", limits);
+    let mut a = next_from::<COIN>(&mut from, &mut previous_from, from_path)?;
+    let mut b = read_record::<COIN>(&mut to)?;
+    let mut changes = Sorter::<CHANGE>::new(&scratch.0, "changes", limits);
     let mut report = DeltaBuildReport {
         from_entries,
         to_entries,
@@ -61,25 +105,25 @@ fn build_with_limits(
         };
         match order {
             Ordering::Less => {
-                changes.push(change(a.as_ref().unwrap(), false))?;
+                changes.push(change::<K, COIN, CHANGE>(a.as_ref().unwrap(), false))?;
                 report.spent_entries += 1;
-                a = next_from(&mut from, &mut previous_from, from_path)?;
+                a = next_from::<COIN>(&mut from, &mut previous_from, from_path)?;
             }
             Ordering::Greater => {
                 let coin = b.as_ref().unwrap();
-                let amount = u64::from_be_bytes(coin[64..72].try_into().unwrap());
+                let amount = u64::from_be_bytes(coin[44 + K..COIN].try_into().unwrap());
                 if amount <= options.dust_threshold_sats {
                     report.dust_created_skipped += 1;
                 } else {
-                    changes.push(change(coin, true))?;
+                    changes.push(change::<K, COIN, CHANGE>(coin, true))?;
                     report.created_entries += 1;
                 }
-                b = read_record::<72>(&mut to)?;
+                b = read_record::<COIN>(&mut to)?;
             }
             Ordering::Equal => {
                 report.unchanged_entries += 1;
-                a = next_from(&mut from, &mut previous_from, from_path)?;
-                b = read_record::<72>(&mut to)?;
+                a = next_from::<COIN>(&mut from, &mut previous_from, from_path)?;
+                b = read_record::<COIN>(&mut to)?;
             }
         }
     }
@@ -88,8 +132,8 @@ fn build_with_limits(
     fs::remove_file(to_sorted)?;
     let sorted_changes = changes.finish()?;
     let counts = scratch.0.join("counts");
-    report.scripts_changed = count_scripts(&sorted_changes, &counts, output)?;
-    write_grouped(
+    report.scripts_changed = count_scripts::<K, CHANGE>(&sorted_changes, &counts, output)?;
+    write_grouped::<K, CHANGE>(
         &sorted_changes,
         &counts,
         output,
@@ -99,45 +143,59 @@ fn build_with_limits(
     Ok(report)
 }
 
-fn entry_count(path: &Path) -> Result<u64, PipelineError> {
+fn entry_count<const K: usize>(path: &Path) -> Result<u64, PipelineError> {
     let bytes = fs::metadata(path)?.len();
-    if bytes % FLAT_UTXO_ENTRY_SIZE as u64 != 0 {
-        return Err(PipelineError::InvalidFlatUtxoSize { bytes });
+    if bytes % flat_entry_size::<K>() as u64 != 0 {
+        return Err(flat_size_error::<K>(bytes));
     }
-    Ok(bytes / FLAT_UTXO_ENTRY_SIZE as u64)
+    Ok(bytes / flat_entry_size::<K>() as u64)
 }
 
-fn sort_snapshot(
+/// [`read_record`] for a record whose width is not a const: `Ok(false)` at
+/// the end of the input, an error for a partial record.
+fn read_exact_or_eof(input: &mut impl BufRead, record: &mut [u8]) -> io::Result<bool> {
+    if input.fill_buf()?.is_empty() {
+        return Ok(false);
+    }
+    input.read_exact(record)?;
+    Ok(true)
+}
+
+fn sort_snapshot<const K: usize, const COIN: usize>(
     path: &Path,
     dir: &Path,
     prefix: &'static str,
     limits: Limits,
 ) -> Result<PathBuf, PipelineError> {
     let mut input = reader(path)?;
-    let mut sorter = Sorter::<72>::new(dir, prefix, limits);
+    let mut sorter = Sorter::<COIN>::new(dir, prefix, limits);
     let mut ordinal = 0u64;
-    while let Some(flat) = read_record::<FLAT_UTXO_ENTRY_SIZE>(&mut input)? {
-        let mut coin: Coin = [0; 72];
-        coin[..32].copy_from_slice(&flat[20..52]);
-        coin[32..36]
-            .copy_from_slice(&u32::from_le_bytes(flat[52..56].try_into().unwrap()).to_be_bytes());
+    // Flat record: script hash(K), txid(32), vout(4), amount(8), height(4).
+    let mut flat = vec![0u8; flat_entry_size::<K>()];
+    while read_exact_or_eof(&mut input, &mut flat)? {
+        let mut coin = [0; COIN];
+        coin[..32].copy_from_slice(&flat[K..K + 32]);
+        coin[32..36].copy_from_slice(
+            &u32::from_le_bytes(flat[K + 32..K + 36].try_into().unwrap()).to_be_bytes(),
+        );
         // Preserve the old first-match behavior even for duplicate target outpoints.
         coin[36..44].copy_from_slice(&ordinal.to_be_bytes());
-        coin[44..64].copy_from_slice(&flat[..20]);
-        coin[64..72]
-            .copy_from_slice(&u64::from_le_bytes(flat[56..64].try_into().unwrap()).to_be_bytes());
+        coin[44..44 + K].copy_from_slice(&flat[..K]);
+        coin[44 + K..COIN].copy_from_slice(
+            &u64::from_le_bytes(flat[K + 36..K + 44].try_into().unwrap()).to_be_bytes(),
+        );
         sorter.push(coin)?;
         ordinal += 1;
     }
     Ok(sorter.finish()?)
 }
 
-fn next_from(
+fn next_from<const COIN: usize>(
     input: &mut BufReader<File>,
     previous: &mut Option<[u8; 36]>,
     path: &Path,
-) -> Result<Option<Coin>, PipelineError> {
-    let coin = read_record::<72>(input)?;
+) -> Result<Option<[u8; COIN]>, PipelineError> {
+    let coin = read_record::<COIN>(input)?;
     if let Some(coin) = &coin {
         let key: [u8; 36] = coin[..36].try_into().unwrap();
         if previous.as_ref() == Some(&key) {
@@ -155,36 +213,43 @@ fn next_from(
     Ok(coin)
 }
 
-fn change(coin: &Coin, created: bool) -> Change {
-    let mut record = [0; 65];
-    record[..20].copy_from_slice(&coin[44..64]);
-    record[20] = u8::from(created);
-    record[21..57].copy_from_slice(&coin[..36]);
+fn change<const K: usize, const COIN: usize, const CHANGE: usize>(
+    coin: &[u8; COIN],
+    created: bool,
+) -> [u8; CHANGE] {
+    let mut record = [0; CHANGE];
+    record[..K].copy_from_slice(&coin[44..44 + K]);
+    record[K] = u8::from(created);
+    record[K + 1..K + 37].copy_from_slice(&coin[..36]);
     if created {
-        record[57..65].copy_from_slice(&coin[64..72]);
+        record[K + 37..CHANGE].copy_from_slice(&coin[44 + K..COIN]);
     }
     record
 }
 
-fn count_scripts(changes: &Path, counts: &Path, output: &Path) -> Result<u64, PipelineError> {
+fn count_scripts<const K: usize, const CHANGE: usize>(
+    changes: &Path,
+    counts: &Path,
+    output: &Path,
+) -> Result<u64, PipelineError> {
     let mut input = reader(changes)?;
     let mut counts = writer(counts)?;
-    let mut next = read_record::<65>(&mut input)?;
+    let mut next = read_record::<CHANGE>(&mut input)?;
     let mut scripts = 0u64;
     while let Some(first) = next {
-        let script = &first[..20];
+        let script = &first[..K];
         let mut spent = 0u64;
         let mut created = 0u64;
         while let Some(record) = next {
-            if &record[..20] != script {
+            if &record[..K] != script {
                 break;
             }
-            if record[20] == 0 {
+            if record[K] == 0 {
                 spent += 1;
             } else {
                 created += 1;
             }
-            next = read_record::<65>(&mut input)?;
+            next = read_record::<CHANGE>(&mut input)?;
         }
         counts.write_all(script)?;
         counts.write_all(&spent.to_le_bytes())?;
@@ -201,7 +266,7 @@ fn count_scripts(changes: &Path, counts: &Path, output: &Path) -> Result<u64, Pi
     Ok(scripts)
 }
 
-fn write_grouped(
+fn write_grouped<const K: usize, const CHANGE: usize>(
     changes: &Path,
     counts: &Path,
     output: &Path,
@@ -211,24 +276,25 @@ fn write_grouped(
     let mut counts = reader(counts)?;
     let mut output = writer(output)?;
     output.write_all(&scripts.to_le_bytes())?;
-    while let Some(group) = read_record::<36>(&mut counts)? {
-        output.write_all(&group[..20])?;
-        let spent = u64::from_le_bytes(group[20..28].try_into().unwrap());
-        let created = u64::from_le_bytes(group[28..36].try_into().unwrap());
+    let mut group = vec![0u8; K + 16];
+    while read_exact_or_eof(&mut counts, &mut group)? {
+        output.write_all(&group[..K])?;
+        let spent = u64::from_le_bytes(group[K..K + 8].try_into().unwrap());
+        let created = u64::from_le_bytes(group[K + 8..K + 16].try_into().unwrap());
         for (count, is_new) in [(spent, false), (created, true)] {
             write_varint_to_writer(&mut output, count)?;
             for _ in 0..count {
-                let mut record: Change = [0; 65];
+                let mut record = [0; CHANGE];
                 input.read_exact(&mut record)?;
-                output.write_all(&record[21..53])?;
+                output.write_all(&record[K + 1..K + 33])?;
                 write_varint_to_writer(
                     &mut output,
-                    u32::from_be_bytes(record[53..57].try_into().unwrap()) as u64,
+                    u32::from_be_bytes(record[K + 33..K + 37].try_into().unwrap()) as u64,
                 )?;
                 if is_new {
                     write_varint_to_writer(
                         &mut output,
-                        u64::from_be_bytes(record[57..65].try_into().unwrap()),
+                        u64::from_be_bytes(record[K + 37..CHANGE].try_into().unwrap()),
                     )?;
                 }
             }

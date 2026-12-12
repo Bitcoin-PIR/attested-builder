@@ -21,6 +21,19 @@ mod cuckoo;
 mod delta;
 mod external_sort;
 mod grouping;
+mod onion_v3;
+mod schema;
+
+pub use onion_v3::{
+    build_onion_merkle_v3, inspect_full_build_onion_layout_v3, OnionMerkleV3BuildReport,
+};
+pub use schema::{
+    record_schema_marker, refuse_stale_schema_marker, require_schema_marker, schema_marker_path,
+    Schema, ANCHOR_MAGIC_V3_DELTA_XOR, ANCHOR_MAGIC_V3_SNAPSHOT_XOR, FLAT_UTXO_ENTRY_SIZE_V3,
+    INDEX_RECORD_SIZE_V3, ONION_INDEX_RECORD_SIZE_V3, ONION_IN_BIN_MERKLE_LEVELS,
+    ONION_MERKLE_PATH_BYTES, SCRIPT_HASH_SIZE_V3,
+};
+use schema::{GROUP_SORT_RECORD_SIZE, GROUP_SORT_RECORD_SIZE_V3};
 
 pub const FLAT_UTXO_ENTRY_SIZE: usize = utxosnapshot::FLAT_UTXO_ENTRY_SIZE as usize;
 pub const SCRIPT_HASH_SIZE: usize = 20;
@@ -161,13 +174,13 @@ pub enum PipelineError {
     OutputExists(PathBuf),
     ChunkIdOverflow(u64),
     ChunkCountOverflow {
-        script_hash: [u8; 20],
+        script_hash: Vec<u8>,
         chunks: usize,
     },
     InvalidOnionEntrySize(usize),
     OnionEntryIdOverflow(u64),
     OnionSpanOverflow {
-        script_hash: [u8; 20],
+        script_hash: Vec<u8>,
         bytes: usize,
         entries: usize,
     },
@@ -210,6 +223,30 @@ pub enum PipelineError {
         actual_bytes: u64,
     },
     InvalidExistingOnionLayout(String),
+    /// A DB V3 record file whose length is not a whole number of records.
+    InvalidRecordFileSize {
+        what: &'static str,
+        bytes: u64,
+        record_size: usize,
+    },
+    /// An input built for the other DB schema.
+    SchemaMismatch {
+        path: PathBuf,
+        reason: String,
+    },
+    /// DB V3 seeds, tags and header magics derive from the chain anchor.
+    SchemaRequiresAnchor,
+    /// Two script keys of one PBC group have the same fingerprint tag.
+    SharedIndexTag {
+        table: &'static str,
+        group_id: usize,
+        tag: u64,
+    },
+    /// A script key has the fingerprint tag 0, the marker of an empty slot.
+    ZeroIndexTag {
+        table: &'static str,
+        group_id: usize,
+    },
 }
 
 impl fmt::Display for PipelineError {
@@ -307,6 +344,36 @@ impl fmt::Display for PipelineError {
             PipelineError::InvalidExistingOnionLayout(reason) => {
                 write!(f, "invalid existing OnionPIR layout: {reason}")
             }
+            PipelineError::InvalidRecordFileSize {
+                what,
+                bytes,
+                record_size,
+            } => write!(
+                f,
+                "{what} file size {bytes} is not divisible by {record_size}"
+            ),
+            PipelineError::SchemaMismatch { path, reason } => {
+                write!(f, "{} {reason}", path.display())
+            }
+            PipelineError::SchemaRequiresAnchor => write!(
+                f,
+                "DB V3 requires a chain or delta anchor to select its seeds and header magic"
+            ),
+            PipelineError::SharedIndexTag {
+                table,
+                group_id,
+                tag,
+            } => write!(
+                f,
+                "[{table}] PBC group {group_id}: two script keys share the fingerprint tag \
+                 {tag:016x}; a client could not tell their slots apart. DB V3 tags depend on \
+                 the anchor block: build at another height."
+            ),
+            PipelineError::ZeroIndexTag { table, group_id } => write!(
+                f,
+                "[{table}] PBC group {group_id}: a script key has the fingerprint tag 0 (an \
+                 empty slot). DB V3 tags depend on the anchor block: build at another height."
+            ),
         }
     }
 }
@@ -614,8 +681,8 @@ pub struct BucketMerkleOptions {
 }
 
 #[derive(Debug, Clone)]
-struct FlatEntry {
-    script_hash: [u8; SCRIPT_HASH_SIZE],
+struct FlatEntry<const K: usize = SCRIPT_HASH_SIZE> {
+    script_hash: [u8; K],
     txid: [u8; TXID_SIZE],
     vout: u32,
     amount: u64,
@@ -630,12 +697,30 @@ struct ShortenedEntry {
     height: u32,
 }
 
-type TopEntry = (usize, [u8; SCRIPT_HASH_SIZE], [u8; TXID_SIZE], u32);
+type TopEntry<const K: usize> = (usize, [u8; K], [u8; TXID_SIZE], u32);
 
 #[derive(Debug, Clone)]
 struct CuckooTableMeta {
     bins_per_table: usize,
     header_size: usize,
+}
+
+/// Flat UTXO record of a `K`-byte script key: key, txid(32), vout(4),
+/// amount(8), height(4).
+const fn flat_entry_size<const K: usize>() -> usize {
+    K + 48
+}
+
+fn flat_size_error<const K: usize>(bytes: u64) -> PipelineError {
+    if K == SCRIPT_HASH_SIZE {
+        PipelineError::InvalidFlatUtxoSize { bytes }
+    } else {
+        PipelineError::InvalidRecordFileSize {
+            what: "flat UTXO",
+            bytes,
+            record_size: flat_entry_size::<K>(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -649,12 +734,24 @@ pub fn build_utxo_chunks(
     out_dir: impl AsRef<Path>,
     options: &UtxoChunkBuildOptions,
 ) -> Result<UtxoChunkBuildReport, PipelineError> {
+    build_utxo_chunks_with_schema(flat_utxo_path, out_dir, options, Schema::V2)
+}
+
+/// [`build_utxo_chunks`] for either DB schema. The flat input must carry the
+/// schema's marker; DB V3 INDEX records are 37 bytes and are marked in turn.
+pub fn build_utxo_chunks_with_schema(
+    flat_utxo_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &UtxoChunkBuildOptions,
+    schema: Schema,
+) -> Result<UtxoChunkBuildReport, PipelineError> {
     if options.partitions == 0 {
         return Err(PipelineError::InvalidPartitions(options.partitions));
     }
 
     let flat_utxo_path = flat_utxo_path.as_ref();
     let out_dir = out_dir.as_ref();
+    require_schema_marker(flat_utxo_path, schema)?;
     std::fs::create_dir_all(out_dir)?;
 
     let chunks_path = out_dir.join(UTXO_CHUNKS_FILENAME);
@@ -666,6 +763,7 @@ pub fn build_utxo_chunks(
             return Err(PipelineError::OutputExists(path.clone()));
         }
     }
+    refuse_stale_schema_marker(&index_path)?;
 
     let chunks_tmp = temp_path(&chunks_path);
     let index_tmp = temp_path(&index_path);
@@ -677,17 +775,28 @@ pub fn build_utxo_chunks(
         }
     }
 
-    let result = build_utxo_chunks_inner(
-        flat_utxo_path,
-        options,
-        &chunks_tmp,
-        &index_tmp,
-        &top_tmp,
-        &whales_tmp,
-    );
+    let result = match schema {
+        Schema::V2 => build_utxo_chunks_inner::<SCRIPT_HASH_SIZE, GROUP_SORT_RECORD_SIZE>(
+            flat_utxo_path,
+            options,
+            &chunks_tmp,
+            &index_tmp,
+            &top_tmp,
+            &whales_tmp,
+        ),
+        Schema::V3 => build_utxo_chunks_inner::<SCRIPT_HASH_SIZE_V3, GROUP_SORT_RECORD_SIZE_V3>(
+            flat_utxo_path,
+            options,
+            &chunks_tmp,
+            &index_tmp,
+            &top_tmp,
+            &whales_tmp,
+        ),
+    };
 
     match result {
         Ok(report) => {
+            record_schema_marker(&index_path, schema)?;
             std::fs::rename(&chunks_tmp, &chunks_path)?;
             std::fs::rename(&index_tmp, &index_path)?;
             std::fs::rename(&top_tmp, &top_path)?;
@@ -708,13 +817,27 @@ pub fn build_onion_pack(
     out_dir: impl AsRef<Path>,
     options: &OnionPackOptions,
 ) -> Result<OnionPackReport, PipelineError> {
+    build_onion_pack_with_schema(flat_utxo_path, out_dir, options, Schema::V2)
+}
+
+/// [`build_onion_pack`] for either DB schema. A DB V3 packed entry keeps its
+/// last 256 bytes zero for the Merkle path [`build_onion_merkle_v3`] writes,
+/// and its Onion INDEX records are 39 bytes and marked.
+pub fn build_onion_pack_with_schema(
+    flat_utxo_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &OnionPackOptions,
+    schema: Schema,
+) -> Result<OnionPackReport, PipelineError> {
     if options.partitions == 0 {
         return Err(PipelineError::InvalidPartitions(options.partitions));
     }
     validate_onion_entry_size(options.entry_size)?;
+    let payload_size = schema.onion_payload_size(options.entry_size)?;
 
     let flat_utxo_path = flat_utxo_path.as_ref();
     let out_dir = out_dir.as_ref();
+    require_schema_marker(flat_utxo_path, schema)?;
     std::fs::create_dir_all(out_dir)?;
 
     let packed_path = out_dir.join(ONION_PACKED_ENTRIES_FILENAME);
@@ -724,6 +847,7 @@ pub fn build_onion_pack(
             return Err(PipelineError::OutputExists(path.clone()));
         }
     }
+    refuse_stale_schema_marker(&index_path)?;
 
     let packed_tmp = temp_path(&packed_path);
     let index_tmp = temp_path(&index_path);
@@ -733,9 +857,25 @@ pub fn build_onion_pack(
         }
     }
 
-    let result = build_onion_pack_inner(flat_utxo_path, options, &packed_tmp, &index_tmp);
+    let result = match schema {
+        Schema::V2 => build_onion_pack_inner::<SCRIPT_HASH_SIZE, GROUP_SORT_RECORD_SIZE>(
+            flat_utxo_path,
+            options,
+            payload_size,
+            &packed_tmp,
+            &index_tmp,
+        ),
+        Schema::V3 => build_onion_pack_inner::<SCRIPT_HASH_SIZE_V3, GROUP_SORT_RECORD_SIZE_V3>(
+            flat_utxo_path,
+            options,
+            payload_size,
+            &packed_tmp,
+            &index_tmp,
+        ),
+    };
     match result {
         Ok(report) => {
+            record_schema_marker(&index_path, schema)?;
             std::fs::rename(&packed_tmp, &packed_path)?;
             std::fs::rename(&index_tmp, &index_path)?;
             Ok(report)
@@ -754,38 +894,64 @@ pub fn build_onion_data_cuckoo(
     out_dir: impl AsRef<Path>,
     options: &OnionDataCuckooOptions,
 ) -> Result<OnionDataCuckooBuildReport, PipelineError> {
+    build_onion_data_cuckoo_with_schema(packed_path, out_dir, options, Schema::V2)
+}
+
+/// [`build_onion_data_cuckoo`] for either DB schema. The packed entries carry
+/// no script key: the Onion INDEX records written beside them by the packing
+/// stage do, and their marker is the one checked. DB V3 writes no bin hashes:
+/// its CHUNK Merkle tree is over the packed entries
+/// ([`build_onion_merkle_v3`]).
+pub fn build_onion_data_cuckoo_with_schema(
+    packed_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &OnionDataCuckooOptions,
+    schema: Schema,
+) -> Result<OnionDataCuckooBuildReport, PipelineError> {
     validate_onion_entry_size(options.entry_size)?;
+    schema.onion_payload_size(options.entry_size)?;
 
     let packed_path = packed_path.as_ref();
     let out_dir = out_dir.as_ref();
+    schema::require_sibling_schema_marker(packed_path, schema)?;
     std::fs::create_dir_all(out_dir)?;
 
     let cuckoo_path = out_dir.join(ONION_CHUNK_CUCKOO_FILENAME);
-    let bin_hashes_path = out_dir.join(ONION_DATA_BIN_HASHES_FILENAME);
-    for path in [&cuckoo_path, &bin_hashes_path] {
+    let mut output_paths = vec![cuckoo_path.clone()];
+    let bin_hashes_path = (schema == Schema::V2).then(|| {
+        let path = out_dir.join(ONION_DATA_BIN_HASHES_FILENAME);
+        output_paths.push(path.clone());
+        path
+    });
+    for path in &output_paths {
         if path.exists() {
             return Err(PipelineError::OutputExists(path.clone()));
         }
     }
-
-    let cuckoo_tmp = temp_path(&cuckoo_path);
-    let bin_hashes_tmp = temp_path(&bin_hashes_path);
-    for path in [&cuckoo_tmp, &bin_hashes_tmp] {
-        if path.exists() {
-            return Err(PipelineError::OutputExists(path.clone()));
+    for path in &output_paths {
+        let tmp = temp_path(path);
+        if tmp.exists() {
+            return Err(PipelineError::OutputExists(tmp));
         }
     }
 
-    let result = build_onion_data_cuckoo_inner(packed_path, options, &cuckoo_tmp, &bin_hashes_tmp);
+    let result = build_onion_data_cuckoo_inner(
+        packed_path,
+        options,
+        schema,
+        &temp_path(&cuckoo_path),
+        bin_hashes_path.as_deref().map(temp_path).as_deref(),
+    );
     match result {
         Ok(report) => {
-            std::fs::rename(&cuckoo_tmp, &cuckoo_path)?;
-            std::fs::rename(&bin_hashes_tmp, &bin_hashes_path)?;
+            for path in output_paths {
+                std::fs::rename(temp_path(&path), path)?;
+            }
             Ok(report)
         }
         Err(e) => {
-            for path in [&cuckoo_tmp, &bin_hashes_tmp] {
-                let _ = std::fs::remove_file(path);
+            for path in output_paths {
+                let _ = std::fs::remove_file(temp_path(&path));
             }
             Err(e)
         }
@@ -797,43 +963,65 @@ pub fn build_onion_index_cuckoo(
     out_dir: impl AsRef<Path>,
     options: &OnionIndexCuckooOptions,
 ) -> Result<OnionIndexCuckooBuildReport, PipelineError> {
+    build_onion_index_cuckoo_with_schema(index_path, out_dir, options, Schema::V2)
+}
+
+/// [`build_onion_index_cuckoo`] for either DB schema. A DB V3 bin holds
+/// `(entry_size - 256) / 15` slots and keeps its last 256 bytes zero for the
+/// Merkle path; the build refuses a PBC group in which two script keys share
+/// a fingerprint tag, and writes no bin hashes.
+pub fn build_onion_index_cuckoo_with_schema(
+    index_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &OnionIndexCuckooOptions,
+    schema: Schema,
+) -> Result<OnionIndexCuckooBuildReport, PipelineError> {
     validate_onion_entry_size(options.entry_size)?;
-    onion_index_slots_per_bin(options.entry_size)?;
+    onion_index_slots_per_bin(schema.onion_payload_size(options.entry_size)?)?;
 
     let index_path = index_path.as_ref();
     let out_dir = out_dir.as_ref();
+    require_schema_marker(index_path, schema)?;
     std::fs::create_dir_all(out_dir)?;
 
     let bins_path = out_dir.join(ONION_INDEX_BINS_FILENAME);
     let meta_path = out_dir.join(ONION_INDEX_META_FILENAME);
-    let bin_hashes_path = out_dir.join(ONION_INDEX_BIN_HASHES_FILENAME);
-    for path in [&bins_path, &meta_path, &bin_hashes_path] {
+    let mut output_paths = vec![bins_path.clone(), meta_path.clone()];
+    let bin_hashes_path = (schema == Schema::V2).then(|| {
+        let path = out_dir.join(ONION_INDEX_BIN_HASHES_FILENAME);
+        output_paths.push(path.clone());
+        path
+    });
+    for path in &output_paths {
         if path.exists() {
             return Err(PipelineError::OutputExists(path.clone()));
         }
     }
-
-    let bins_tmp = temp_path(&bins_path);
-    let meta_tmp = temp_path(&meta_path);
-    let bin_hashes_tmp = temp_path(&bin_hashes_path);
-    for path in [&bins_tmp, &meta_tmp, &bin_hashes_tmp] {
-        if path.exists() {
-            return Err(PipelineError::OutputExists(path.clone()));
+    for path in &output_paths {
+        let tmp = temp_path(path);
+        if tmp.exists() {
+            return Err(PipelineError::OutputExists(tmp));
         }
     }
 
-    let result =
-        build_onion_index_cuckoo_inner(index_path, options, &bins_tmp, &meta_tmp, &bin_hashes_tmp);
+    let result = build_onion_index_cuckoo_inner(
+        index_path,
+        options,
+        schema,
+        &temp_path(&bins_path),
+        &temp_path(&meta_path),
+        bin_hashes_path.as_deref().map(temp_path).as_deref(),
+    );
     match result {
         Ok(report) => {
-            std::fs::rename(&bins_tmp, &bins_path)?;
-            std::fs::rename(&meta_tmp, &meta_path)?;
-            std::fs::rename(&bin_hashes_tmp, &bin_hashes_path)?;
+            for path in output_paths {
+                std::fs::rename(temp_path(&path), path)?;
+            }
             Ok(report)
         }
         Err(e) => {
-            for path in [&bins_tmp, &meta_tmp, &bin_hashes_tmp] {
-                let _ = std::fs::remove_file(path);
+            for path in output_paths {
+                let _ = std::fs::remove_file(temp_path(&path));
             }
             Err(e)
         }
@@ -910,23 +1098,50 @@ pub fn build_grouped_delta_from_flat_sets(
     out_grouped_delta_path: impl AsRef<Path>,
     options: &DeltaBuildOptions,
 ) -> Result<DeltaBuildReport, PipelineError> {
+    build_grouped_delta_from_flat_sets_with_schema(
+        from_flat_utxo_path,
+        to_flat_utxo_path,
+        out_grouped_delta_path,
+        options,
+        Schema::V2,
+    )
+}
+
+/// [`build_grouped_delta_from_flat_sets`] for either DB schema. Both flat
+/// inputs must carry the schema's marker. A DB V3 grouped delta has 32-byte
+/// script keys; the file has no header and no key width in it, so it is
+/// marked.
+pub fn build_grouped_delta_from_flat_sets_with_schema(
+    from_flat_utxo_path: impl AsRef<Path>,
+    to_flat_utxo_path: impl AsRef<Path>,
+    out_grouped_delta_path: impl AsRef<Path>,
+    options: &DeltaBuildOptions,
+    schema: Schema,
+) -> Result<DeltaBuildReport, PipelineError> {
     let from_flat_utxo_path = from_flat_utxo_path.as_ref();
     let to_flat_utxo_path = to_flat_utxo_path.as_ref();
     let out_grouped_delta_path = out_grouped_delta_path.as_ref();
+    require_schema_marker(from_flat_utxo_path, schema)?;
+    require_schema_marker(to_flat_utxo_path, schema)?;
     if out_grouped_delta_path.exists() {
         return Err(PipelineError::OutputExists(
             out_grouped_delta_path.to_path_buf(),
         ));
     }
+    refuse_stale_schema_marker(out_grouped_delta_path)?;
     let tmp = temp_path(out_grouped_delta_path);
     if tmp.exists() {
         return Err(PipelineError::OutputExists(tmp));
     }
 
-    let result = delta::build(from_flat_utxo_path, to_flat_utxo_path, &tmp, options);
+    let result = match schema {
+        Schema::V2 => delta::build(from_flat_utxo_path, to_flat_utxo_path, &tmp, options),
+        Schema::V3 => delta::build_v3(from_flat_utxo_path, to_flat_utxo_path, &tmp, options),
+    };
 
     match result {
         Ok(report) => {
+            record_schema_marker(out_grouped_delta_path, schema)?;
             std::fs::rename(&tmp, out_grouped_delta_path)?;
             Ok(report)
         }
@@ -942,14 +1157,27 @@ pub fn build_delta_chunks(
     chunks_path: impl AsRef<Path>,
     index_path: impl AsRef<Path>,
 ) -> Result<DeltaChunkBuildReport, PipelineError> {
+    build_delta_chunks_with_schema(grouped_delta_path, chunks_path, index_path, Schema::V2)
+}
+
+/// [`build_delta_chunks`] for either DB schema: 32-byte keys in the grouped
+/// delta and 37-byte INDEX records for DB V3, both marked.
+pub fn build_delta_chunks_with_schema(
+    grouped_delta_path: impl AsRef<Path>,
+    chunks_path: impl AsRef<Path>,
+    index_path: impl AsRef<Path>,
+    schema: Schema,
+) -> Result<DeltaChunkBuildReport, PipelineError> {
     let grouped_delta_path = grouped_delta_path.as_ref();
     let chunks_path = chunks_path.as_ref();
     let index_path = index_path.as_ref();
+    require_schema_marker(grouped_delta_path, schema)?;
     for path in [chunks_path, index_path] {
         if path.exists() {
             return Err(PipelineError::OutputExists(path.to_path_buf()));
         }
     }
+    refuse_stale_schema_marker(index_path)?;
     let chunks_tmp = temp_path(chunks_path);
     let index_tmp = temp_path(index_path);
     for path in [&chunks_tmp, &index_tmp] {
@@ -958,9 +1186,10 @@ pub fn build_delta_chunks(
         }
     }
 
-    let result = build_delta_chunks_inner(grouped_delta_path, &chunks_tmp, &index_tmp);
+    let result = build_delta_chunks_inner(grouped_delta_path, &chunks_tmp, &index_tmp, schema);
     match result {
         Ok(report) => {
+            record_schema_marker(index_path, schema)?;
             std::fs::rename(&chunks_tmp, chunks_path)?;
             std::fs::rename(&index_tmp, index_path)?;
             Ok(report)
@@ -978,10 +1207,25 @@ pub fn build_delta_onion_pack(
     out_dir: impl AsRef<Path>,
     options: &OnionPackOptions,
 ) -> Result<DeltaOnionPackReport, PipelineError> {
+    build_delta_onion_pack_with_schema(grouped_delta_path, out_dir, options, Schema::V2)
+}
+
+/// [`build_delta_onion_pack`] for either DB schema. As in
+/// [`build_onion_pack_with_schema`], a DB V3 packed entry keeps its last 256
+/// bytes zero for its Merkle path and the Onion INDEX records are 39 bytes
+/// and marked.
+pub fn build_delta_onion_pack_with_schema(
+    grouped_delta_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &OnionPackOptions,
+    schema: Schema,
+) -> Result<DeltaOnionPackReport, PipelineError> {
     validate_onion_entry_size(options.entry_size)?;
+    let payload_size = schema.onion_payload_size(options.entry_size)?;
 
     let grouped_delta_path = grouped_delta_path.as_ref();
     let out_dir = out_dir.as_ref();
+    require_schema_marker(grouped_delta_path, schema)?;
     std::fs::create_dir_all(out_dir)?;
 
     let packed_path = out_dir.join(ONION_PACKED_ENTRIES_FILENAME);
@@ -991,6 +1235,7 @@ pub fn build_delta_onion_pack(
             return Err(PipelineError::OutputExists(path.clone()));
         }
     }
+    refuse_stale_schema_marker(&index_path)?;
     let packed_tmp = temp_path(&packed_path);
     let index_tmp = temp_path(&index_path);
     for path in [&packed_tmp, &index_tmp] {
@@ -999,9 +1244,17 @@ pub fn build_delta_onion_pack(
         }
     }
 
-    let result = build_delta_onion_pack_inner(grouped_delta_path, &packed_tmp, &index_tmp, options);
+    let result = build_delta_onion_pack_inner(
+        grouped_delta_path,
+        &packed_tmp,
+        &index_tmp,
+        options,
+        payload_size,
+        schema,
+    );
     match result {
         Ok(report) => {
+            record_schema_marker(&index_path, schema)?;
             std::fs::rename(&packed_tmp, packed_path)?;
             std::fs::rename(&index_tmp, index_path)?;
             Ok(report)
@@ -1019,8 +1272,22 @@ pub fn build_index_cuckoo(
     output_path: impl AsRef<Path>,
     options: &IndexCuckooOptions,
 ) -> Result<IndexCuckooBuildReport, PipelineError> {
+    build_index_cuckoo_with_schema(index_path, output_path, options, Schema::V2)
+}
+
+/// [`build_index_cuckoo`] for either DB schema. DB V3 reads 37-byte records,
+/// places them with the V3 hashes, writes keyed SHA-256 tags under the V3
+/// header magic, and refuses a PBC group in which two script keys share a
+/// fingerprint tag.
+pub fn build_index_cuckoo_with_schema(
+    index_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    options: &IndexCuckooOptions,
+    schema: Schema,
+) -> Result<IndexCuckooBuildReport, PipelineError> {
     let index_path = index_path.as_ref();
     let output_path = output_path.as_ref();
+    require_schema_marker(index_path, schema)?;
     if output_path.exists() {
         return Err(PipelineError::OutputExists(output_path.to_path_buf()));
     }
@@ -1032,7 +1299,10 @@ pub fn build_index_cuckoo(
         return Err(PipelineError::OutputExists(tmp_path));
     }
 
-    let result = cuckoo::build_index(index_path, &tmp_path, options);
+    let result = match schema {
+        Schema::V2 => cuckoo::build_index(index_path, &tmp_path, options),
+        Schema::V3 => cuckoo::build_index_v3(index_path, &tmp_path, options),
+    };
     match result {
         Ok(report) => {
             std::fs::rename(&tmp_path, output_path)?;
@@ -1050,8 +1320,21 @@ pub fn build_chunk_cuckoo(
     output_path: impl AsRef<Path>,
     options: &ChunkCuckooOptions,
 ) -> Result<ChunkCuckooBuildReport, PipelineError> {
+    build_chunk_cuckoo_with_schema(chunks_path, output_path, options, Schema::V2)
+}
+
+/// [`build_chunk_cuckoo`] for either DB schema. Chunks carry no script key;
+/// the schema is that of the INDEX records written beside them, whose marker
+/// is checked. DB V3 differs in its seed and header magic only.
+pub fn build_chunk_cuckoo_with_schema(
+    chunks_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    options: &ChunkCuckooOptions,
+    schema: Schema,
+) -> Result<ChunkCuckooBuildReport, PipelineError> {
     let chunks_path = chunks_path.as_ref();
     let output_path = output_path.as_ref();
+    schema::require_sibling_schema_marker(chunks_path, schema)?;
     if output_path.exists() {
         return Err(PipelineError::OutputExists(output_path.to_path_buf()));
     }
@@ -1063,7 +1346,7 @@ pub fn build_chunk_cuckoo(
         return Err(PipelineError::OutputExists(tmp_path));
     }
 
-    let result = cuckoo::build_chunks(chunks_path, &tmp_path, options);
+    let result = cuckoo::build_chunks(chunks_path, &tmp_path, options, schema);
     match result {
         Ok(report) => {
             std::fs::rename(&tmp_path, output_path)?;
@@ -1095,6 +1378,24 @@ pub fn build_bucket_merkle_with_options(
     out_dir: impl AsRef<Path>,
     options: &BucketMerkleOptions,
 ) -> Result<BucketMerkleBuildReport, PipelineError> {
+    build_bucket_merkle_with_schema(
+        index_cuckoo_path,
+        chunk_cuckoo_path,
+        out_dir,
+        options,
+        Schema::V2,
+    )
+}
+
+/// [`build_bucket_merkle_with_options`] for either DB schema. The trees are
+/// the same; both tables must carry a header magic of `schema`.
+pub fn build_bucket_merkle_with_schema(
+    index_cuckoo_path: impl AsRef<Path>,
+    chunk_cuckoo_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &BucketMerkleOptions,
+    schema: Schema,
+) -> Result<BucketMerkleBuildReport, PipelineError> {
     let index_cuckoo_path = index_cuckoo_path.as_ref();
     let chunk_cuckoo_path = chunk_cuckoo_path.as_ref();
     let out_dir = out_dir.as_ref();
@@ -1108,6 +1409,7 @@ pub fn build_bucket_merkle_with_options(
         INDEX_SLOTS_PER_BIN,
         INDEX_PBC_HASHES,
         INDEX_SLOT_SIZE,
+        schema,
     )?;
     let mut chunk = bucket_merkle::Input::open(
         chunk_cuckoo_path,
@@ -1117,6 +1419,7 @@ pub fn build_bucket_merkle_with_options(
         CHUNK_SLOTS_PER_BIN,
         CHUNK_PBC_HASHES,
         CHUNK_SLOT_SIZE,
+        schema,
     )?;
 
     let index_sibling_levels = compute_sibling_levels(index.meta.bins_per_table);
@@ -1165,6 +1468,81 @@ pub fn build_bucket_merkle_with_options(
             Err(e)
         }
     }
+}
+
+/// What the headers of the DPF/HarmonyPIR INDEX and CHUNK tables of a build
+/// say, after checking each against its file length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DpfTablesLayout {
+    pub index_bins_per_table: u32,
+    pub chunk_bins_per_table: u32,
+    pub index_master_seed: u64,
+    pub index_tag_seed: u64,
+    pub chunk_master_seed: u64,
+    pub anchor_bytes: Vec<u8>,
+}
+
+/// Read the headers of `batch_pir_cuckoo.bin` and `chunk_pir_cuckoo.bin`.
+/// Both must be tables of `schema` with the same anchor. The bucket Merkle
+/// root is computed from these two files, so a proof that names a schema
+/// has to check that they are of it, not only the Onion tables.
+pub fn inspect_dpf_tables(
+    index_cuckoo_path: impl AsRef<Path>,
+    chunk_cuckoo_path: impl AsRef<Path>,
+    schema: Schema,
+) -> Result<DpfTablesLayout, PipelineError> {
+    let read = |path: &Path, magic, header_size, k, slots, hashes, slot_size| {
+        let mut file = File::open(path)?;
+        let mut header = Vec::new();
+        (&mut file)
+            .take((header_size + DELTA_ANCHOR_BYTES) as u64)
+            .read_to_end(&mut header)?;
+        let meta = parse_cuckoo_meta(path, &header, magic, header_size, k, slots, hashes, schema)?;
+        validate_cuckoo_body(
+            path,
+            file.metadata()?.len() as usize,
+            &meta,
+            k,
+            slots * slot_size,
+        )?;
+        header.truncate(meta.header_size);
+        Ok::<_, PipelineError>((meta, header))
+    };
+    let index_cuckoo_path = index_cuckoo_path.as_ref();
+    let (index, index_header) = read(
+        index_cuckoo_path,
+        INDEX_CUCKOO_MAGIC,
+        INDEX_CUCKOO_HEADER_SIZE,
+        INDEX_K,
+        INDEX_SLOTS_PER_BIN,
+        INDEX_PBC_HASHES,
+        INDEX_SLOT_SIZE,
+    )?;
+    let chunk_cuckoo_path = chunk_cuckoo_path.as_ref();
+    let (chunk, chunk_header) = read(
+        chunk_cuckoo_path,
+        CHUNK_CUCKOO_MAGIC,
+        CHUNK_CUCKOO_HEADER_SIZE,
+        CHUNK_K,
+        CHUNK_SLOTS_PER_BIN,
+        CHUNK_PBC_HASHES,
+        CHUNK_SLOT_SIZE,
+    )?;
+    let anchor_bytes = index_header[INDEX_CUCKOO_HEADER_SIZE..].to_vec();
+    if chunk_header[CHUNK_CUCKOO_HEADER_SIZE..] != anchor_bytes {
+        return Err(PipelineError::InvalidCuckooHeader {
+            path: chunk_cuckoo_path.to_path_buf(),
+            reason: "anchor differs from the INDEX table's".into(),
+        });
+    }
+    Ok(DpfTablesLayout {
+        index_bins_per_table: index.bins_per_table as u32,
+        chunk_bins_per_table: chunk.bins_per_table as u32,
+        index_master_seed: u64::from_le_bytes(index_header[24..32].try_into().unwrap()),
+        index_tag_seed: u64::from_le_bytes(index_header[32..40].try_into().unwrap()),
+        chunk_master_seed: u64::from_le_bytes(chunk_header[24..32].try_into().unwrap()),
+        anchor_bytes,
+    })
 }
 
 // Full-memory references retained for differential tests of group spooling.
@@ -1247,7 +1625,26 @@ fn build_index_cuckoo_legacy(
     })
 }
 
+#[cfg(test)]
 fn build_index_cuckoo_table(
+    index_data: &[u8],
+    entries: &[usize],
+    group_id: usize,
+    bins_per_table: usize,
+    master_seed: u64,
+) -> Result<Vec<u32>, PipelineError> {
+    build_index_cuckoo_table_for(
+        Schema::V2,
+        index_data,
+        entries,
+        group_id,
+        bins_per_table,
+        master_seed,
+    )
+}
+
+fn build_index_cuckoo_table_for(
+    schema: Schema,
     index_data: &[u8],
     entries: &[usize],
     group_id: usize,
@@ -1261,6 +1658,7 @@ fn build_index_cuckoo_table(
     ];
     for local_index in 0..entries.len() {
         if !cuckoo_insert_index(
+            schema,
             &mut table,
             index_data,
             entries,
@@ -1382,6 +1780,7 @@ fn parse_cuckoo_meta(
     expected_k: usize,
     expected_slots_per_bin: usize,
     expected_num_hashes: usize,
+    schema: Schema,
 ) -> Result<CuckooTableMeta, PipelineError> {
     if data.len() < legacy_header_size {
         return Err(PipelineError::InvalidCuckooHeader {
@@ -1393,12 +1792,18 @@ fn parse_cuckoo_meta(
     let legacy_magic = expected_magic;
     let snapshot_magic = expected_magic ^ ANCHOR_MAGIC_SNAPSHOT_XOR;
     let delta_magic = expected_magic ^ ANCHOR_MAGIC_DELTA_XOR;
-    let anchor_len = if magic == legacy_magic {
-        0
-    } else if magic == snapshot_magic {
-        CHAIN_ANCHOR_BYTES
-    } else if magic == delta_magic {
-        DELTA_ANCHOR_BYTES
+    let anchor_len = if let Some(anchor_len) = schema.anchor_len(magic, legacy_magic) {
+        anchor_len
+    } else if Schema::V2.anchor_len(magic, legacy_magic).is_some()
+        || Schema::V3.anchor_len(magic, legacy_magic).is_some()
+    {
+        return Err(PipelineError::SchemaMismatch {
+            path: path.to_path_buf(),
+            reason: format!(
+                "header magic 0x{magic:016x} is not a DB {schema:?} table: run this stage with \
+                 the schema the table was built for"
+            ),
+        });
     } else {
         return Err(PipelineError::InvalidCuckooHeader {
             path: path.to_path_buf(),
@@ -1542,7 +1947,7 @@ fn sha256(data: &[u8]) -> Hash256 {
     h.finalize().into()
 }
 
-fn build_utxo_chunks_inner(
+fn build_utxo_chunks_inner<const K: usize, const R: usize>(
     flat_utxo_path: &Path,
     options: &UtxoChunkBuildOptions,
     chunks_path: &Path,
@@ -1551,10 +1956,10 @@ fn build_utxo_chunks_inner(
     whales_path: &Path,
 ) -> Result<UtxoChunkBuildReport, PipelineError> {
     let bytes = std::fs::metadata(flat_utxo_path)?.len();
-    if bytes % FLAT_UTXO_ENTRY_SIZE as u64 != 0 {
-        return Err(PipelineError::InvalidFlatUtxoSize { bytes });
+    if bytes % flat_entry_size::<K>() as u64 != 0 {
+        return Err(flat_size_error::<K>(bytes));
     }
-    let input_entries = bytes / FLAT_UTXO_ENTRY_SIZE as u64;
+    let input_entries = bytes / flat_entry_size::<K>() as u64;
 
     let mut chunks_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(chunks_path)?);
     let mut index_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(index_path)?);
@@ -1572,14 +1977,14 @@ fn build_utxo_chunks_inner(
         data_bytes: 0,
         padding_bytes: 0,
     };
-    let mut whale_entries: Vec<([u8; SCRIPT_HASH_SIZE], usize)> = Vec::new();
-    let mut top_heap: BinaryHeap<Reverse<TopEntry>> = BinaryHeap::new();
+    let mut whale_entries: Vec<([u8; K], usize)> = Vec::new();
+    let mut top_heap: BinaryHeap<Reverse<TopEntry<K>>> = BinaryHeap::new();
 
-    let dust_skipped = grouping::visit(
+    let dust_skipped = grouping::visit_keyed::<K, R>(
         flat_utxo_path,
         chunks_path,
         options,
-        |script_hash, count, mut entries| {
+        |script_hash: [u8; K], count, mut entries| {
             if count > options.max_utxos_per_spk {
                 write_index_entry(&mut index_writer, &script_hash, 0, 0)?;
                 whale_entries.push((script_hash, count));
@@ -1601,7 +2006,7 @@ fn build_utxo_chunks_inner(
             let num_chunks = data_len.div_ceil(CHUNK_SIZE);
             if num_chunks > u8::MAX as usize {
                 return Err(PipelineError::ChunkCountOverflow {
-                    script_hash,
+                    script_hash: script_hash.to_vec(),
                     chunks: num_chunks,
                 });
             }
@@ -1637,7 +2042,7 @@ fn build_utxo_chunks_inner(
     chunks_writer.flush()?;
     index_writer.flush()?;
     report.chunks_file_bytes = current_offset;
-    report.index_file_bytes = report.index_entries * INDEX_RECORD_SIZE as u64;
+    report.index_file_bytes = report.index_entries * (K + 4 + 1) as u64;
 
     write_top100(top_path, top_heap)?;
     write_whales(whales_path, &mut whale_entries, options.max_utxos_per_spk)?;
@@ -1645,20 +2050,21 @@ fn build_utxo_chunks_inner(
     Ok(report)
 }
 
-fn build_onion_pack_inner(
+fn build_onion_pack_inner<const K: usize, const R: usize>(
     flat_utxo_path: &Path,
     options: &OnionPackOptions,
+    payload_size: usize,
     packed_path: &Path,
     index_path: &Path,
 ) -> Result<OnionPackReport, PipelineError> {
     let bytes = std::fs::metadata(flat_utxo_path)?.len();
-    if bytes % FLAT_UTXO_ENTRY_SIZE as u64 != 0 {
-        return Err(PipelineError::InvalidFlatUtxoSize { bytes });
+    if bytes % flat_entry_size::<K>() as u64 != 0 {
+        return Err(flat_size_error::<K>(bytes));
     }
-    let input_entries = bytes / FLAT_UTXO_ENTRY_SIZE as u64;
+    let input_entries = bytes / flat_entry_size::<K>() as u64;
 
     let packed_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(packed_path)?);
-    let mut packer = OnionPacker::new(packed_writer, options.entry_size);
+    let mut packer = OnionPacker::new(packed_writer, options.entry_size, payload_size);
     let mut index_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(index_path)?);
 
     let mut report = OnionPackReport {
@@ -1679,11 +2085,11 @@ fn build_onion_pack_inner(
         dust_threshold_sats: options.dust_threshold_sats,
         max_utxos_per_spk: options.max_utxos_per_spk,
     };
-    let dust_skipped = grouping::visit(
+    let dust_skipped = grouping::visit_keyed::<K, R>(
         flat_utxo_path,
         packed_path,
         &group_options,
-        |script_hash, count, mut entries| {
+        |script_hash: [u8; K], count, mut entries| {
             if count > options.max_utxos_per_spk {
                 write_onion_index_entry(&mut index_writer, &script_hash, 0, 0, ONION_WHALE_FLAG)?;
                 report.whale_spks_excluded += 1;
@@ -1713,7 +2119,7 @@ fn build_onion_pack_inner(
     report.onion_entries = packer.entry_count;
     report.packed_file_bytes = packer.entry_count * options.entry_size as u64;
     report.index_file_bytes =
-        (report.groups_packed + report.whale_spks_excluded) * ONION_INDEX_RECORD_SIZE as u64;
+        (report.groups_packed + report.whale_spks_excluded) * (K + 4 + 2 + 1) as u64;
     report.data_bytes = packer.total_data;
     report.padding_bytes = packer.total_padding;
 
@@ -1724,6 +2130,7 @@ fn build_delta_chunks_inner(
     grouped_delta_path: &Path,
     chunks_path: &Path,
     index_path: &Path,
+    schema: Schema,
 ) -> Result<DeltaChunkBuildReport, PipelineError> {
     let data = std::fs::read(grouped_delta_path)?;
     let mut chunks_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(chunks_path)?);
@@ -1743,13 +2150,17 @@ fn build_delta_chunks_inner(
     };
 
     for _ in 0..num_scripts {
-        let (script_hash, delta_bytes) =
-            read_delta_group_body(&data, &mut pos, grouped_delta_path)?;
+        let (script_hash, delta_bytes) = read_delta_group_body(
+            &data,
+            &mut pos,
+            grouped_delta_path,
+            schema.script_hash_size(),
+        )?;
         let num_chunks = delta_bytes.len().div_ceil(CHUNK_SIZE);
         report.index_entries += 1;
 
         if num_chunks > u8::MAX as usize {
-            write_index_entry(&mut index_writer, &script_hash, 0, 0)?;
+            write_index_entry(&mut index_writer, script_hash, 0, 0)?;
             report.skipped_too_large += 1;
             continue;
         }
@@ -1764,7 +2175,7 @@ fn build_delta_chunks_inner(
         }
         write_index_entry(
             &mut index_writer,
-            &script_hash,
+            script_hash,
             next_chunk_id as u32,
             num_chunks as u8,
         )?;
@@ -1783,7 +2194,7 @@ fn build_delta_chunks_inner(
     chunks_writer.flush()?;
     index_writer.flush()?;
     report.chunks_file_bytes = next_chunk_id * CHUNK_SIZE as u64;
-    report.index_file_bytes = report.index_entries * INDEX_RECORD_SIZE as u64;
+    report.index_file_bytes = report.index_entries * schema.index_record_size() as u64;
     Ok(report)
 }
 
@@ -1792,10 +2203,12 @@ fn build_delta_onion_pack_inner(
     packed_path: &Path,
     index_path: &Path,
     options: &OnionPackOptions,
+    payload_size: usize,
+    schema: Schema,
 ) -> Result<DeltaOnionPackReport, PipelineError> {
     let data = std::fs::read(grouped_delta_path)?;
     let packed_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(packed_path)?);
-    let mut packer = OnionPacker::new(packed_writer, options.entry_size);
+    let mut packer = OnionPacker::new(packed_writer, options.entry_size, payload_size);
     let mut index_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(index_path)?);
     let mut pos = 0usize;
     let num_scripts = read_delta_u32(&data, &mut pos, grouped_delta_path)? as usize;
@@ -1812,19 +2225,23 @@ fn build_delta_onion_pack_inner(
     };
 
     for _ in 0..num_scripts {
-        let (script_hash, delta_bytes) =
-            read_delta_group_body(&data, &mut pos, grouped_delta_path)?;
+        let (script_hash, delta_bytes) = read_delta_group_body(
+            &data,
+            &mut pos,
+            grouped_delta_path,
+            schema.script_hash_size(),
+        )?;
         report.max_serialized_len = report.max_serialized_len.max(delta_bytes.len());
-        if delta_bytes.len().div_ceil(options.entry_size) > u8::MAX as usize {
-            write_onion_index_entry(&mut index_writer, &script_hash, 0, 0, ONION_WHALE_FLAG)?;
+        if delta_bytes.len().div_ceil(payload_size) > u8::MAX as usize {
+            write_onion_index_entry(&mut index_writer, script_hash, 0, 0, ONION_WHALE_FLAG)?;
             report.whale_spks_excluded += 1;
             continue;
         }
 
-        let (entry_id, byte_offset, num_entries) = packer.pack(&script_hash, delta_bytes)?;
+        let (entry_id, byte_offset, num_entries) = packer.pack(script_hash, delta_bytes)?;
         write_onion_index_entry(
             &mut index_writer,
-            &script_hash,
+            script_hash,
             entry_id,
             byte_offset,
             num_entries,
@@ -1842,8 +2259,8 @@ fn build_delta_onion_pack_inner(
     index_writer.flush()?;
     report.onion_entries = packer.entry_count;
     report.packed_file_bytes = packer.entry_count * options.entry_size as u64;
-    report.index_file_bytes =
-        (report.groups_packed + report.whale_spks_excluded) * ONION_INDEX_RECORD_SIZE as u64;
+    report.index_file_bytes = (report.groups_packed + report.whale_spks_excluded)
+        * schema.onion_index_record_size() as u64;
     report.data_bytes = packer.total_data;
     report.padding_bytes = packer.total_padding;
     Ok(report)
@@ -1852,8 +2269,9 @@ fn build_delta_onion_pack_inner(
 fn build_onion_data_cuckoo_inner(
     packed_path: &Path,
     options: &OnionDataCuckooOptions,
+    schema: Schema,
     cuckoo_path: &Path,
-    bin_hashes_path: &Path,
+    bin_hashes_path: Option<&Path>,
 ) -> Result<OnionDataCuckooBuildReport, PipelineError> {
     let bytes = std::fs::metadata(packed_path)?.len();
     if bytes % options.entry_size as u64 != 0 {
@@ -1904,20 +2322,24 @@ fn build_onion_data_cuckoo_inner(
     };
 
     let bins_per_table_u32 = bins_per_table as u32;
-    write_onion_data_cuckoo_file(
+    write_onion_data_cuckoo_file_for(
+        schema,
         cuckoo_path,
         &tables,
         bins_per_table_u32,
         packed_entries,
         options,
     )?;
-    let bin_hashes_file_bytes = write_onion_data_bin_hashes(
-        bin_hashes_path,
-        packed_path,
-        &tables,
-        bins_per_table,
-        options,
-    )?;
+    let bin_hashes_file_bytes = match bin_hashes_path {
+        Some(bin_hashes_path) => write_onion_data_bin_hashes(
+            bin_hashes_path,
+            packed_path,
+            &tables,
+            bins_per_table,
+            options,
+        )?,
+        None => 0,
+    };
 
     let header_size = ONION_DATA_CUCKOO_HEADER_SIZE
         + header_anchor(options.snapshot_anchor, options.delta_anchor).map_or(0, |a| a.len());
@@ -1933,32 +2355,66 @@ fn build_onion_data_cuckoo_inner(
 fn build_onion_index_cuckoo_inner(
     index_path: &Path,
     options: &OnionIndexCuckooOptions,
+    schema: Schema,
     bins_path: &Path,
     meta_path: &Path,
-    bin_hashes_path: &Path,
+    bin_hashes_path: Option<&Path>,
 ) -> Result<OnionIndexCuckooBuildReport, PipelineError> {
+    let record_size = schema.onion_index_record_size();
+    let script_hash_size = schema.script_hash_size();
     let index_data = std::fs::read(index_path)?;
-    if index_data.len() as u64 % ONION_INDEX_RECORD_SIZE as u64 != 0 {
-        return Err(PipelineError::InvalidIndexSize {
-            bytes: index_data.len() as u64,
+    if index_data.len() as u64 % record_size as u64 != 0 {
+        return Err(match schema {
+            Schema::V2 => PipelineError::InvalidIndexSize {
+                bytes: index_data.len() as u64,
+            },
+            Schema::V3 => PipelineError::InvalidRecordFileSize {
+                what: "Onion INDEX record",
+                bytes: index_data.len() as u64,
+                record_size,
+            },
         });
     }
-    let index_entries = index_data.len() / ONION_INDEX_RECORD_SIZE;
+    let index_entries = index_data.len() / record_size;
     if index_entries > u32::MAX as usize {
         return Err(PipelineError::OnionEntryIdOverflow(index_entries as u64));
     }
-    let slots_per_bin = onion_index_slots_per_bin(options.entry_size)?;
+    let slots_per_bin = onion_index_slots_per_bin(schema.onion_payload_size(options.entry_size)?)?;
+    // Fail before any table work if the header magic cannot be formed.
+    schema.magic(
+        ONION_INDEX_META_MAGIC,
+        header_anchor(options.snapshot_anchor, options.delta_anchor).as_ref(),
+    )?;
 
     let mut non_whale_entries = 0u64;
     let mut groups: Vec<Vec<u32>> = (0..INDEX_K).map(|_| Vec::new()).collect();
     for i in 0..index_entries {
-        let base = i * ONION_INDEX_RECORD_SIZE;
-        let script_hash = &index_data[base..base + SCRIPT_HASH_SIZE];
-        if index_data[base + ONION_INDEX_RECORD_SIZE - 1] != ONION_WHALE_FLAG {
+        let base = i * record_size;
+        let script_hash = &index_data[base..base + script_hash_size];
+        if index_data[base + record_size - 1] != ONION_WHALE_FLAG {
             non_whale_entries += 1;
         }
-        for group in derive_groups_3(script_hash, INDEX_K) {
+        for group in schema.derive_groups_3(script_hash, INDEX_K) {
             groups[group].push(i as u32);
+        }
+    }
+
+    // DB V3: one keyed SHA-256 per record, shared by the tag check and the
+    // three slots the record is written to.
+    let tags_v3: Option<Vec<u64>> = (schema == Schema::V3).then(|| {
+        index_data
+            .chunks_exact(record_size)
+            .map(|record| {
+                u64::from_le_bytes(schema.tag(options.tag_seed, &record[..script_hash_size]))
+            })
+            .collect()
+    });
+    if let Some(tags) = &tags_v3 {
+        let mut group_tags = Vec::new();
+        for (group_id, entries) in groups.iter().enumerate() {
+            group_tags.clear();
+            group_tags.extend(entries.iter().map(|&i| tags[i as usize]));
+            schema::check_group_tags("OnionPIR INDEX", group_id, &mut group_tags)?;
         }
     }
 
@@ -1971,6 +2427,7 @@ fn build_onion_index_cuckoo_inner(
             let mut sorted = entries.clone();
             sorted.sort_unstable();
             match build_onion_index_cuckoo_table(
+                schema,
                 group_id,
                 &sorted,
                 &index_data,
@@ -1995,22 +2452,32 @@ fn build_onion_index_cuckoo_inner(
     };
 
     write_onion_index_bins_and_hashes(
+        schema,
         bins_path,
         bin_hashes_path,
         &tables,
         &index_data,
+        tags_v3.as_deref(),
         bins_per_table,
         slots_per_bin,
         options,
     )?;
-    write_onion_index_meta(meta_path, bins_per_table as u32, slots_per_bin, options)?;
+    write_onion_index_meta_for(
+        schema,
+        meta_path,
+        bins_per_table as u32,
+        slots_per_bin,
+        options,
+    )?;
 
     let raw_bins_file_bytes = INDEX_K as u64 * bins_per_table as u64 * options.entry_size as u64;
     let meta_file_bytes = ONION_INDEX_META_HEADER_SIZE as u64
         + header_anchor(options.snapshot_anchor, options.delta_anchor).map_or(0, |a| a.len())
             as u64;
-    let bin_hashes_file_bytes =
-        8 + INDEX_K as u64 * bins_per_table as u64 * MERKLE_HASH_SIZE as u64;
+    let bin_hashes_file_bytes = match bin_hashes_path {
+        Some(_) => 8 + INDEX_K as u64 * bins_per_table as u64 * MERKLE_HASH_SIZE as u64,
+        None => 0,
+    };
 
     Ok(OnionIndexCuckooBuildReport {
         index_entries: index_entries as u64,
@@ -3144,13 +3611,23 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()))
 }
 
+#[cfg(test)]
 fn write_index_cuckoo_header<W: Write>(
     writer: &mut W,
     bins_per_table: u32,
     options: &IndexCuckooOptions,
 ) -> Result<(), PipelineError> {
+    write_index_cuckoo_header_for(Schema::V2, writer, bins_per_table, options)
+}
+
+fn write_index_cuckoo_header_for<W: Write>(
+    schema: Schema,
+    writer: &mut W,
+    bins_per_table: u32,
+    options: &IndexCuckooOptions,
+) -> Result<(), PipelineError> {
     let anchor = header_anchor(options.snapshot_anchor, options.delta_anchor);
-    let magic = cuckoo_magic(INDEX_CUCKOO_MAGIC, anchor.as_ref());
+    let magic = schema.magic(INDEX_CUCKOO_MAGIC, anchor.as_ref())?;
     writer.write_all(&magic.to_le_bytes())?;
     writer.write_all(&(INDEX_K as u32).to_le_bytes())?;
     writer.write_all(&(INDEX_SLOTS_PER_BIN as u32).to_le_bytes())?;
@@ -3164,13 +3641,23 @@ fn write_index_cuckoo_header<W: Write>(
     Ok(())
 }
 
+#[cfg(test)]
 fn write_chunk_cuckoo_header<W: Write>(
     writer: &mut W,
     bins_per_table: u32,
     options: &ChunkCuckooOptions,
 ) -> Result<(), PipelineError> {
+    write_chunk_cuckoo_header_for(Schema::V2, writer, bins_per_table, options)
+}
+
+fn write_chunk_cuckoo_header_for<W: Write>(
+    schema: Schema,
+    writer: &mut W,
+    bins_per_table: u32,
+    options: &ChunkCuckooOptions,
+) -> Result<(), PipelineError> {
     let anchor = header_anchor(options.snapshot_anchor, options.delta_anchor);
-    let magic = cuckoo_magic(CHUNK_CUCKOO_MAGIC, anchor.as_ref());
+    let magic = schema.magic(CHUNK_CUCKOO_MAGIC, anchor.as_ref())?;
     writer.write_all(&magic.to_le_bytes())?;
     writer.write_all(&(CHUNK_K as u32).to_le_bytes())?;
     writer.write_all(&(CHUNK_SLOTS_PER_BIN as u32).to_le_bytes())?;
@@ -3213,7 +3700,7 @@ fn cuckoo_magic(legacy_magic: u64, anchor: Option<&HeaderAnchorBytes>) -> u64 {
 
 fn write_index_entry<W: Write>(
     writer: &mut W,
-    script_hash: &[u8; SCRIPT_HASH_SIZE],
+    script_hash: &[u8],
     start_chunk_id: u32,
     num_chunks: u8,
 ) -> Result<(), PipelineError> {
@@ -3419,7 +3906,7 @@ fn write_one_tree_top_with_arity<W: Write>(
 
 fn write_onion_index_entry<W: Write>(
     writer: &mut W,
-    script_hash: &[u8; SCRIPT_HASH_SIZE],
+    script_hash: &[u8],
     entry_id: u32,
     byte_offset: u16,
     num_entries: u8,
@@ -3438,27 +3925,29 @@ struct OnionPacker<W: Write> {
     entry_count: u64,
     total_padding: u64,
     total_data: u64,
+    /// Bytes of one packed entry that hold UTXO data: the whole entry in DB
+    /// V2; in DB V3 the entry's last 256 bytes stay zero here for its Merkle
+    /// path.
     entry_size: usize,
 }
 
 impl<W: Write> OnionPacker<W> {
-    fn new(writer: W, entry_size: usize) -> Self {
+    /// `record_size` is the size of an entry on disk (one OnionPIR
+    /// plaintext), `payload_size` the part of it that data is packed into.
+    fn new(writer: W, record_size: usize, payload_size: usize) -> Self {
+        debug_assert!(payload_size > 0 && payload_size <= record_size);
         Self {
             writer,
-            current_entry: vec![0u8; entry_size],
+            current_entry: vec![0u8; record_size],
             current_pos: 0,
             entry_count: 0,
             total_padding: 0,
             total_data: 0,
-            entry_size,
+            entry_size: payload_size,
         }
     }
 
-    fn pack(
-        &mut self,
-        script_hash: &[u8; SCRIPT_HASH_SIZE],
-        data: &[u8],
-    ) -> Result<(u32, u16, u8), PipelineError> {
+    fn pack(&mut self, script_hash: &[u8], data: &[u8]) -> Result<(u32, u16, u8), PipelineError> {
         let data_len = data.len();
         self.total_data += data_len as u64;
 
@@ -3494,7 +3983,7 @@ impl<W: Write> OnionPacker<W> {
         let num_entries = data_len.div_ceil(self.entry_size);
         if num_entries > u8::MAX as usize {
             return Err(PipelineError::OnionSpanOverflow {
-                script_hash: *script_hash,
+                script_hash: script_hash.to_vec(),
                 bytes: data_len,
                 entries: num_entries,
             });
@@ -3558,6 +4047,7 @@ impl<W: Write> OnionPacker<W> {
 }
 
 fn build_onion_index_cuckoo_table(
+    schema: Schema,
     group_id: usize,
     entries: &[u32],
     index_data: &[u8],
@@ -3572,9 +4062,9 @@ fn build_onion_index_cuckoo_table(
     let key1 = derive_cuckoo_key(master_seed, group_id, 1);
 
     for &idx in entries {
-        let script_hash = onion_index_script_hash(index_data, idx);
-        let bin0 = cuckoo_hash(script_hash, key0, bins_per_table);
-        let bin1 = cuckoo_hash(script_hash, key1, bins_per_table);
+        let script_hash = onion_index_script_hash(schema, index_data, idx);
+        let bin0 = schema.cuckoo_hash(script_hash, key0, bins_per_table);
+        let bin1 = schema.cuckoo_hash(script_hash, key1, bins_per_table);
         let (first, second) = if bin_occupancy[bin0] <= bin_occupancy[bin1] {
             (bin0, bin1)
         } else {
@@ -3597,9 +4087,9 @@ fn build_onion_index_cuckoo_table(
             let evicted = table[slot_index];
             table[slot_index] = current_idx;
 
-            let ev_script_hash = onion_index_script_hash(index_data, evicted);
-            let ev_bin0 = cuckoo_hash(ev_script_hash, key0, bins_per_table);
-            let ev_bin1 = cuckoo_hash(ev_script_hash, key1, bins_per_table);
+            let ev_script_hash = onion_index_script_hash(schema, index_data, evicted);
+            let ev_bin0 = schema.cuckoo_hash(ev_script_hash, key0, bins_per_table);
+            let ev_bin1 = schema.cuckoo_hash(ev_script_hash, key1, bins_per_table);
             let alt_bin = if ev_bin0 == current_bin {
                 ev_bin1
             } else {
@@ -3645,55 +4135,79 @@ fn place_onion_index_slot(
     true
 }
 
-fn onion_index_script_hash(index_data: &[u8], idx: u32) -> &[u8] {
-    let base = idx as usize * ONION_INDEX_RECORD_SIZE;
-    &index_data[base..base + SCRIPT_HASH_SIZE]
+fn onion_index_script_hash(schema: Schema, index_data: &[u8], idx: u32) -> &[u8] {
+    let base = idx as usize * schema.onion_index_record_size();
+    &index_data[base..base + schema.script_hash_size()]
 }
 
+/// Write every bin as `options.entry_size` bytes, group after group, and, in
+/// DB V2, the SHA-256 of each as its Merkle leaf. A DB V3 bin has its slots
+/// in the payload and its last 256 bytes zero until
+/// [`build_onion_merkle_v3`] writes the path there; its leaf binds the bin's
+/// position and is computed then. `tags_v3` are the DB V3 tags by record.
+#[allow(clippy::too_many_arguments)]
 fn write_onion_index_bins_and_hashes(
+    schema: Schema,
     bins_path: &Path,
-    bin_hashes_path: &Path,
+    bin_hashes_path: Option<&Path>,
     tables: &[Vec<u32>],
     index_data: &[u8],
+    tags_v3: Option<&[u64]>,
     bins_per_table: usize,
     slots_per_bin: usize,
     options: &OnionIndexCuckooOptions,
 ) -> Result<(), PipelineError> {
     let mut bins_writer = BufWriter::with_capacity(1024 * 1024, File::create_new(bins_path)?);
-    let mut hashes_writer =
-        BufWriter::with_capacity(1024 * 1024, File::create_new(bin_hashes_path)?);
-    hashes_writer.write_all(&(INDEX_K as u32).to_le_bytes())?;
-    hashes_writer.write_all(&(bins_per_table as u32).to_le_bytes())?;
+    let mut hashes_writer = match bin_hashes_path {
+        Some(path) => {
+            let mut writer = BufWriter::with_capacity(1024 * 1024, File::create_new(path)?);
+            writer.write_all(&(INDEX_K as u32).to_le_bytes())?;
+            writer.write_all(&(bins_per_table as u32).to_le_bytes())?;
+            Some(writer)
+        }
+        None => None,
+    };
 
     let mut bin = vec![0u8; options.entry_size];
     for table in tables {
         for bin_index in 0..bins_per_table {
             serialize_onion_index_bin(
+                schema,
                 &mut bin,
                 table,
                 bin_index,
                 index_data,
+                tags_v3,
                 slots_per_bin,
                 options.tag_seed,
             );
             bins_writer.write_all(&bin)?;
-            let hash = sha256(&bin);
-            hashes_writer.write_all(&hash)?;
+            if let Some(hashes_writer) = &mut hashes_writer {
+                let hash = sha256(&bin);
+                hashes_writer.write_all(&hash)?;
+            }
         }
     }
     bins_writer.flush()?;
-    hashes_writer.flush()?;
+    if let Some(mut hashes_writer) = hashes_writer {
+        hashes_writer.flush()?;
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serialize_onion_index_bin(
+    schema: Schema,
     out: &mut [u8],
     table: &[u32],
     bin: usize,
     index_data: &[u8],
+    tags_v3: Option<&[u64]>,
     slots_per_bin: usize,
     tag_seed: u64,
 ) {
+    let record_size = schema.onion_index_record_size();
+    let script_hash_size = schema.script_hash_size();
     out.fill(0);
     let base = bin * slots_per_bin;
     for slot in 0..slots_per_bin {
@@ -3702,26 +4216,40 @@ fn serialize_onion_index_bin(
             continue;
         }
 
-        let record_base = idx as usize * ONION_INDEX_RECORD_SIZE;
-        let script_hash = &index_data[record_base..record_base + SCRIPT_HASH_SIZE];
-        let tag = compute_tag(tag_seed, script_hash);
+        let record_base = idx as usize * record_size;
+        let script_hash = &index_data[record_base..record_base + script_hash_size];
+        let tag = match tags_v3 {
+            Some(tags) => tags[idx as usize].to_le_bytes(),
+            None => schema.tag(tag_seed, script_hash),
+        };
         let slot_offset = slot * ONION_INDEX_SLOT_SIZE;
-        out[slot_offset..slot_offset + 8].copy_from_slice(&tag.to_le_bytes());
+        out[slot_offset..slot_offset + 8].copy_from_slice(&tag);
         out[slot_offset + 8..slot_offset + ONION_INDEX_SLOT_SIZE].copy_from_slice(
-            &index_data[record_base + SCRIPT_HASH_SIZE..record_base + ONION_INDEX_RECORD_SIZE],
+            &index_data[record_base + script_hash_size..record_base + record_size],
         );
     }
 }
 
+#[cfg(test)]
 fn write_onion_index_meta(
     path: &Path,
     bins_per_table: u32,
     slots_per_bin: usize,
     options: &OnionIndexCuckooOptions,
 ) -> Result<(), PipelineError> {
-    let mut writer = BufWriter::new(File::create_new(path)?);
+    write_onion_index_meta_for(Schema::V2, path, bins_per_table, slots_per_bin, options)
+}
+
+fn write_onion_index_meta_for(
+    schema: Schema,
+    path: &Path,
+    bins_per_table: u32,
+    slots_per_bin: usize,
+    options: &OnionIndexCuckooOptions,
+) -> Result<(), PipelineError> {
     let anchor = header_anchor(options.snapshot_anchor, options.delta_anchor);
-    let magic = cuckoo_magic(ONION_INDEX_META_MAGIC, anchor.as_ref());
+    let magic = schema.magic(ONION_INDEX_META_MAGIC, anchor.as_ref())?;
+    let mut writer = BufWriter::new(File::create_new(path)?);
     writer.write_all(&magic.to_le_bytes())?;
     writer.write_all(&(INDEX_K as u32).to_le_bytes())?;
     writer.write_all(&(ONION_INDEX_CUCKOO_HASHES as u32).to_le_bytes())?;
@@ -3811,6 +4339,7 @@ fn build_onion_data_cuckoo_table(
     Some(table)
 }
 
+#[cfg(test)]
 fn write_onion_data_cuckoo_file(
     path: &Path,
     tables: &[Vec<u32>],
@@ -3818,9 +4347,27 @@ fn write_onion_data_cuckoo_file(
     packed_entries: u64,
     options: &OnionDataCuckooOptions,
 ) -> Result<(), PipelineError> {
-    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create_new(path)?);
+    write_onion_data_cuckoo_file_for(
+        Schema::V2,
+        path,
+        tables,
+        bins_per_table,
+        packed_entries,
+        options,
+    )
+}
+
+fn write_onion_data_cuckoo_file_for(
+    schema: Schema,
+    path: &Path,
+    tables: &[Vec<u32>],
+    bins_per_table: u32,
+    packed_entries: u64,
+    options: &OnionDataCuckooOptions,
+) -> Result<(), PipelineError> {
     let anchor = header_anchor(options.snapshot_anchor, options.delta_anchor);
-    let magic = cuckoo_magic(ONION_DATA_CUCKOO_MAGIC, anchor.as_ref());
+    let magic = schema.magic(ONION_DATA_CUCKOO_MAGIC, anchor.as_ref())?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create_new(path)?);
     writer.write_all(&magic.to_le_bytes())?;
     writer.write_all(&(CHUNK_K as u32).to_le_bytes())?;
     writer.write_all(&(ONION_DATA_CUCKOO_HASHES as u32).to_le_bytes())?;
@@ -4000,6 +4547,7 @@ fn compute_tag(tag_seed: u64, script_hash: &[u8]) -> u64 {
 }
 
 fn cuckoo_insert_index(
+    schema: Schema,
     table: &mut [u32],
     index_data: &[u8],
     entries: &[usize],
@@ -4007,11 +4555,13 @@ fn cuckoo_insert_index(
     keys: &[u64; INDEX_CUCKOO_HASHES],
     bins_per_table: usize,
 ) -> bool {
+    let record_size = schema.index_record_size();
+    let script_hash_size = schema.script_hash_size();
     let hash_fn = |idx: usize, hf: usize| -> usize {
         let global_idx = entries[idx];
-        let offset = global_idx * INDEX_RECORD_SIZE;
-        let script_hash = &index_data[offset..offset + SCRIPT_HASH_SIZE];
-        cuckoo_hash(script_hash, keys[hf], bins_per_table)
+        let offset = global_idx * record_size;
+        let script_hash = &index_data[offset..offset + script_hash_size];
+        schema.cuckoo_hash(script_hash, keys[hf], bins_per_table)
     };
 
     for hf in 0..INDEX_CUCKOO_HASHES {
@@ -4111,7 +4661,7 @@ fn cuckoo_insert_chunk(
     false
 }
 
-fn push_top_entry(heap: &mut BinaryHeap<Reverse<TopEntry>>, entry: TopEntry) {
+fn push_top_entry<const K: usize>(heap: &mut BinaryHeap<Reverse<TopEntry<K>>>, entry: TopEntry<K>) {
     if heap.len() < TOP_N {
         heap.push(Reverse(entry));
     } else if entry.0 > heap.peek().expect("heap nonempty").0 .0 {
@@ -4120,8 +4670,11 @@ fn push_top_entry(heap: &mut BinaryHeap<Reverse<TopEntry>>, entry: TopEntry) {
     }
 }
 
-fn write_top100(path: &Path, heap: BinaryHeap<Reverse<TopEntry>>) -> Result<(), PipelineError> {
-    let mut entries: Vec<TopEntry> = heap
+fn write_top100<const K: usize>(
+    path: &Path,
+    heap: BinaryHeap<Reverse<TopEntry<K>>>,
+) -> Result<(), PipelineError> {
+    let mut entries: Vec<TopEntry<K>> = heap
         .into_sorted_vec()
         .into_iter()
         .map(|Reverse(e)| e)
@@ -4138,9 +4691,9 @@ fn write_top100(path: &Path, heap: BinaryHeap<Reverse<TopEntry>>) -> Result<(), 
     Ok(())
 }
 
-fn write_whales(
+fn write_whales<const K: usize>(
     path: &Path,
-    whale_entries: &mut Vec<([u8; SCRIPT_HASH_SIZE], usize)>,
+    whale_entries: &mut Vec<([u8; K], usize)>,
     max_utxos_per_spk: usize,
 ) -> Result<(), PipelineError> {
     whale_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -4249,19 +4802,16 @@ fn take_delta_bytes<'a>(
     Ok(out)
 }
 
+/// One script of a grouped delta: its key (`script_hash_size` bytes) and its
+/// delta body. The file carries no key width, so a file read with the other
+/// schema's width leaves the varint structure and is reported as malformed.
 fn read_delta_group_body<'a>(
     data: &'a [u8],
     pos: &mut usize,
     path: &Path,
-) -> Result<([u8; SCRIPT_HASH_SIZE], &'a [u8]), PipelineError> {
-    let mut script_hash = [0u8; SCRIPT_HASH_SIZE];
-    script_hash.copy_from_slice(take_delta_bytes(
-        data,
-        pos,
-        SCRIPT_HASH_SIZE,
-        path,
-        "script hash",
-    )?);
+    script_hash_size: usize,
+) -> Result<(&'a [u8], &'a [u8]), PipelineError> {
+    let script_hash = take_delta_bytes(data, pos, script_hash_size, path, "script hash")?;
     let body_start = *pos;
 
     let spent = read_delta_varint(data, pos, path)?;
@@ -4280,36 +4830,36 @@ fn read_delta_group_body<'a>(
     Ok((script_hash, &data[body_start..*pos]))
 }
 
-struct FlatEntryIter {
+struct FlatEntryIter<const K: usize> {
     reader: BufReader<File>,
-    buf: [u8; FLAT_UTXO_ENTRY_SIZE],
+    buf: Vec<u8>,
 }
 
-impl FlatEntryIter {
+impl<const K: usize> FlatEntryIter<K> {
     fn open(path: &Path) -> Result<Self, PipelineError> {
         Ok(Self {
             reader: BufReader::with_capacity(1024 * 1024, File::open(path)?),
-            buf: [0u8; FLAT_UTXO_ENTRY_SIZE],
+            buf: vec![0u8; flat_entry_size::<K>()],
         })
     }
 }
 
-impl Iterator for FlatEntryIter {
-    type Item = Result<FlatEntry, PipelineError>;
+impl<const K: usize> Iterator for FlatEntryIter<K> {
+    type Item = Result<FlatEntry<K>, PipelineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self.reader.read_exact(&mut self.buf) {
             Ok(()) => {
-                let mut script_hash = [0u8; SCRIPT_HASH_SIZE];
-                script_hash.copy_from_slice(&self.buf[..SCRIPT_HASH_SIZE]);
+                let mut script_hash = [0u8; K];
+                script_hash.copy_from_slice(&self.buf[..K]);
                 let mut txid = [0u8; TXID_SIZE];
-                txid.copy_from_slice(&self.buf[20..52]);
+                txid.copy_from_slice(&self.buf[K..K + 32]);
                 Some(Ok(FlatEntry {
                     script_hash,
                     txid,
-                    vout: u32::from_le_bytes(self.buf[52..56].try_into().unwrap()),
-                    amount: u64::from_le_bytes(self.buf[56..64].try_into().unwrap()),
-                    height: u32::from_le_bytes(self.buf[64..68].try_into().unwrap()),
+                    vout: u32::from_le_bytes(self.buf[K + 32..K + 36].try_into().unwrap()),
+                    amount: u64::from_le_bytes(self.buf[K + 36..K + 44].try_into().unwrap()),
+                    height: u32::from_le_bytes(self.buf[K + 44..K + 48].try_into().unwrap()),
                 }))
             }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
