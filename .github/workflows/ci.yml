@@ -21,6 +21,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p rootbundle --all-targets
 
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # A fixed toolchain: a new stable release adds lints, and this job should
+      # change only when the toolchain is bumped on purpose.
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      # chunks_exact_to_as_chunks (new in 1.100) would rewrite the record
+      # iteration of the stages into fixed-size arrays; it is allowed here so
+      # the stage code that produces database bytes does not change for a lint.
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
+
   workspace:
     name: workspace tests
     runs-on: ubuntu-24.04

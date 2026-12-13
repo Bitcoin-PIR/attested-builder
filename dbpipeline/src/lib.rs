@@ -1220,7 +1220,7 @@ fn build_chunk_cuckoo_legacy(
     options: &ChunkCuckooOptions,
 ) -> Result<ChunkCuckooBuildReport, PipelineError> {
     let chunks = std::fs::read(chunks_path)?;
-    if chunks.len() as u64 % CHUNK_SIZE as u64 != 0 {
+    if !(chunks.len() as u64).is_multiple_of(CHUNK_SIZE as u64) {
         return Err(PipelineError::InvalidChunksSize {
             bytes: chunks.len() as u64,
         });
@@ -1518,7 +1518,7 @@ fn build_utxo_chunks_inner<const K: usize, const R: usize>(
                 return Ok(());
             }
 
-            entries.sort_unstable_by(|a, b| b.height.cmp(&a.height));
+            entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.height));
             let first_txid = entries[0].txid;
             let first_vout = entries[0].vout;
             let data = serialize_group_sorted(&entries);
@@ -1621,7 +1621,7 @@ fn build_onion_pack_inner<const K: usize, const R: usize>(
                 return Ok(());
             }
 
-            entries.sort_unstable_by(|a, b| b.height.cmp(&a.height));
+            entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.height));
             let data = serialize_group_sorted(&entries);
             report.max_serialized_len = report.max_serialized_len.max(data.len());
             let (entry_id, byte_offset, num_entries) = packer.pack(&script_hash, &data)?;
@@ -1862,7 +1862,7 @@ fn build_onion_index_cuckoo_inner(
     let record_size = ONION_INDEX_RECORD_SIZE_V3;
     let script_hash_size = SCRIPT_HASH_SIZE_V3;
     let index_data = std::fs::read(index_path)?;
-    if index_data.len() as u64 % record_size as u64 != 0 {
+    if !(index_data.len() as u64).is_multiple_of(record_size as u64) {
         return Err(PipelineError::InvalidRecordFileSize {
             what: "Onion INDEX record",
             bytes: index_data.len() as u64,

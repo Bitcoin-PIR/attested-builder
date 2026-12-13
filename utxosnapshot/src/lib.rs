@@ -452,7 +452,7 @@ fn report_progress(
     if progress_interval == 0 {
         return;
     }
-    if coins == total_coins || coins % progress_interval == 0 {
+    if coins == total_coins || coins.is_multiple_of(progress_interval) {
         progress(ScanProgress { coins, total_coins });
     }
 }
@@ -819,7 +819,7 @@ mod tests {
             return 0;
         }
         let mut e = 0;
-        while n % 10 == 0 && e < 9 {
+        while n.is_multiple_of(10) && e < 9 {
             n /= 10;
             e += 1;
         }

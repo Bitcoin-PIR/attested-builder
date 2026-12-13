@@ -288,10 +288,7 @@ place. A stage refuses inputs that a DB V3 stage did not write."
     );
 }
 
-fn parse_optional_anchor<'a>(
-    args: &'a [String],
-    start: usize,
-) -> Result<Option<&'a str>, ExitCode> {
+fn parse_optional_anchor(args: &[String], start: usize) -> Result<Option<&str>, ExitCode> {
     if args.len() == start {
         return Ok(None);
     }
@@ -613,10 +610,10 @@ fn build_onion_merkle(
     }
 }
 
-fn parse_onion_entry_size_and_anchor<'a>(
-    args: &'a [String],
+fn parse_onion_entry_size_and_anchor(
+    args: &[String],
     default_entry_size: usize,
-) -> Result<(usize, Option<&'a str>), ExitCode> {
+) -> Result<(usize, Option<&str>), ExitCode> {
     let mut entry_size = default_entry_size;
     let mut anchor_path: Option<&str> = None;
 

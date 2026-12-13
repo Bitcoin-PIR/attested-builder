@@ -200,6 +200,7 @@ fn collect_payload_roots(out_dir: &Path) -> Result<Vec<rootbundle::NamedRoot>, S
     Ok(roots)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn root_bundle_payload_from_dir(
     out_dir: &Path,
     network_magic: [u8; 4],
@@ -258,6 +259,7 @@ fn write_payload_file(
 /// Build a snapshot root payload of a DB V3 database: the DB V3 build-params
 /// hash over the scanner-verified in-bin Onion Merkle layout. The Onion file
 /// hashes it names are those of the bins with their Merkle paths written.
+#[allow(clippy::too_many_arguments)]
 pub fn build_root_bundle_payload_v3(
     out_dir: &str,
     network_magic_hex: &str,
@@ -389,6 +391,7 @@ fn build_snapshot_root_bundle_payload(
 
 /// Build a delta root payload of a DB V3 database; see
 /// [`build_root_bundle_payload_v3`].
+#[allow(clippy::too_many_arguments)]
 pub fn build_delta_root_bundle_payload_v3(
     out_dir: &str,
     network_magic_hex: &str,
