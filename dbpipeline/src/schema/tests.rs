@@ -31,122 +31,69 @@ fn db_v3_hashes_match_the_reference_vectors() {
 }
 
 #[test]
-fn schema_selects_widths_hashes_and_tags() {
-    assert_eq!(Schema::default(), Schema::V2);
-    for (schema, key, flat, index, onion_index) in
-        [(Schema::V2, 20, 68, 25, 27), (Schema::V3, 32, 80, 37, 39)]
-    {
-        assert_eq!(schema.script_hash_size(), key);
-        assert_eq!(schema.flat_entry_size(), flat);
-        assert_eq!(schema.index_record_size(), index);
-        assert_eq!(schema.onion_index_record_size(), onion_index);
-    }
-    assert_eq!(GROUP_SORT_RECORD_SIZE, 77);
+fn widths_hashes_and_tags() {
+    assert_eq!(SCRIPT_HASH_SIZE_V3, 32);
+    assert_eq!(FLAT_UTXO_ENTRY_SIZE_V3, 80);
+    assert_eq!(INDEX_RECORD_SIZE_V3, 37);
+    assert_eq!(ONION_INDEX_RECORD_SIZE_V3, 39);
     assert_eq!(GROUP_SORT_RECORD_SIZE_V3, 89);
 
-    let sh: Vec<u8> = (0..32).collect();
-    // DB V2 reads the first 20 bytes only; DB V3 mixes all four words.
-    assert_eq!(
-        Schema::V2.derive_groups_3(&sh, 75),
-        derive_groups_3(&sh[..20], 75)
-    );
-    assert_eq!(Schema::V3.derive_groups_3(&sh, 75), [18, 41, 51]);
-    assert_eq!(
-        Schema::V2.cuckoo_hash(&sh, 7, 1009),
-        cuckoo_hash(&sh[..20], 7, 1009)
-    );
-    assert_eq!(Schema::V3.cuckoo_hash(&sh, 0xa6bd4e9214b7a32f, 1009), 972);
-    assert_eq!(
-        Schema::V2.tag(29, &sh),
-        compute_tag(29, &sh[..20]).to_le_bytes()
-    );
-    assert_eq!(
-        Schema::V3.tag(0x0123456789abcdef, &sh),
-        [0x20, 0x29, 0x90, 0x33, 0x7b, 0xb3, 0xfd, 0xb7]
-    );
     // The seed is inside the hash: another seed is another tag, and the last
     // 12 key bytes matter.
-    assert_ne!(Schema::V3.tag(1, &sh), Schema::V3.tag(2, &sh));
+    let sh: Vec<u8> = (0..32).collect();
+    assert_ne!(compute_tag_v3(1, &sh), compute_tag_v3(2, &sh));
     let mut other = sh.clone();
     other[31] ^= 1;
-    assert_ne!(Schema::V3.tag(1, &sh), Schema::V3.tag(1, &other));
+    assert_ne!(compute_tag_v3(1, &sh), compute_tag_v3(1, &other));
     assert_ne!(
-        Schema::V3.derive_groups_3(&sh, 1 << 20),
-        Schema::V3.derive_groups_3(&other, 1 << 20)
+        derive_groups_3_v3(&sh, 1 << 20),
+        derive_groups_3_v3(&other, 1 << 20)
     );
 }
 
 #[test]
 fn onion_payload_leaves_the_merkle_path() {
     assert_eq!(ONION_MERKLE_PATH_BYTES, 256);
-    assert_eq!(Schema::V2.onion_payload_size(7_680).unwrap(), 7_680);
-    assert_eq!(Schema::V3.onion_payload_size(7_680).unwrap(), 7_424);
-    assert_eq!(Schema::V3.onion_payload_size(257).unwrap(), 1);
+    assert_eq!(onion_payload_size(7_680).unwrap(), 7_424);
+    assert_eq!(onion_payload_size(257).unwrap(), 1);
     for too_small in [0, 255, 256] {
         assert!(matches!(
-            Schema::V3.onion_payload_size(too_small),
+            onion_payload_size(too_small),
             Err(PipelineError::InvalidOnionEntrySize(n)) if n == too_small
         ));
     }
 }
 
 #[test]
-fn header_magics_tell_the_schemas_apart() {
+fn header_magics_carry_the_anchor_kind() {
     let snapshot = HeaderAnchorBytes::Snapshot([7; CHAIN_ANCHOR_BYTES]);
     let delta = HeaderAnchorBytes::Delta([9; DELTA_ANCHOR_BYTES]);
-    for legacy in [
+    for base in [
         INDEX_CUCKOO_MAGIC,
         CHUNK_CUCKOO_MAGIC,
         ONION_DATA_CUCKOO_MAGIC,
         ONION_INDEX_META_MAGIC,
     ] {
-        // DB V2 magics are the ones the existing writers emit.
-        assert_eq!(Schema::V2.magic(legacy, None).unwrap(), legacy);
-        assert_eq!(
-            Schema::V2.magic(legacy, Some(&snapshot)).unwrap(),
-            legacy ^ ANCHOR_MAGIC_SNAPSHOT_XOR
-        );
-        assert_eq!(
-            Schema::V2.magic(legacy, Some(&delta)).unwrap(),
-            legacy ^ ANCHOR_MAGIC_DELTA_XOR
-        );
-        let v3_snapshot = Schema::V3.magic(legacy, Some(&snapshot)).unwrap();
-        let v3_delta = Schema::V3.magic(legacy, Some(&delta)).unwrap();
-        assert_eq!(v3_snapshot, legacy ^ 0x0000_0003_0000_0000);
-        assert_eq!(v3_delta, legacy ^ 0x0000_0004_0000_0000);
+        let v3_snapshot = magic(base, Some(&snapshot)).unwrap();
+        let v3_delta = magic(base, Some(&delta)).unwrap();
+        assert_eq!(v3_snapshot, base ^ 0x0000_0003_0000_0000);
+        assert_eq!(v3_delta, base ^ 0x0000_0004_0000_0000);
         assert!(matches!(
-            Schema::V3.magic(legacy, None),
+            magic(base, None),
             Err(PipelineError::SchemaRequiresAnchor)
         ));
 
-        assert_eq!(Schema::V2.anchor_len(legacy, legacy), Some(0));
-        assert_eq!(
-            Schema::V2.anchor_len(legacy ^ ANCHOR_MAGIC_SNAPSHOT_XOR, legacy),
-            Some(CHAIN_ANCHOR_BYTES)
-        );
-        assert_eq!(
-            Schema::V2.anchor_len(legacy ^ ANCHOR_MAGIC_DELTA_XOR, legacy),
-            Some(DELTA_ANCHOR_BYTES)
-        );
-        assert_eq!(
-            Schema::V3.anchor_len(v3_snapshot, legacy),
-            Some(CHAIN_ANCHOR_BYTES)
-        );
-        assert_eq!(
-            Schema::V3.anchor_len(v3_delta, legacy),
-            Some(DELTA_ANCHOR_BYTES)
-        );
-        // Neither schema reads the other's magic, nor an unknown one.
-        for magic in [v3_snapshot, v3_delta, legacy ^ 0x0000_0005_0000_0000] {
-            assert_eq!(Schema::V2.anchor_len(magic, legacy), None);
-        }
-        for magic in [
-            legacy,
-            legacy ^ ANCHOR_MAGIC_SNAPSHOT_XOR,
-            legacy ^ ANCHOR_MAGIC_DELTA_XOR,
-            legacy ^ 0x0000_0005_0000_0000,
+        assert_eq!(anchor_len(v3_snapshot, base), Some(CHAIN_ANCHOR_BYTES));
+        assert_eq!(anchor_len(v3_delta, base), Some(DELTA_ANCHOR_BYTES));
+        // The base magic, the anchored magics of other formats (XOR 1, 2)
+        // and unknown ones are no DB V3 magic.
+        for xor in [
+            0,
+            0x0000_0001_0000_0000,
+            0x0000_0002_0000_0000,
+            0x0000_0005_0000_0000,
         ] {
-            assert_eq!(Schema::V3.anchor_len(magic, legacy), None);
+            assert_eq!(anchor_len(base ^ xor, base), None);
         }
     }
 }
@@ -189,7 +136,7 @@ fn tag_check_refuses_a_shared_or_zero_tag() {
 }
 
 #[test]
-fn markers_bind_a_headerless_file_to_its_schema() {
+fn markers_bind_a_headerless_file_to_db_v3() {
     let dir = fixture("markers");
     let artifact = dir.join("utxo_set.bin");
     std::fs::write(&artifact, [0u8; 80]).unwrap();
@@ -198,36 +145,27 @@ fn markers_bind_a_headerless_file_to_its_schema() {
         dir.join("utxo_set.bin.schema")
     );
 
-    // Unmarked: a DB V2 artifact.
-    require_schema_marker(&artifact, Schema::V2).unwrap();
-    let err = require_schema_marker(&artifact, Schema::V3).unwrap_err();
+    // Unmarked: refused.
+    let err = require_schema_marker(&artifact).unwrap_err();
     assert!(matches!(err, PipelineError::SchemaMismatch { .. }));
     assert!(err.to_string().contains("is not marked DB V3"));
     refuse_stale_schema_marker(&artifact).unwrap();
 
-    // DB V2 records nothing, so its directories are unchanged.
-    record_schema_marker(&artifact, Schema::V2).unwrap();
-    assert!(!schema_marker_path(&artifact).exists());
-
-    record_schema_marker(&artifact, Schema::V3).unwrap();
+    record_schema_marker(&artifact).unwrap();
     assert_eq!(
         std::fs::read(schema_marker_path(&artifact)).unwrap(),
         b"3\n"
     );
-    require_schema_marker(&artifact, Schema::V3).unwrap();
-    let err = require_schema_marker(&artifact, Schema::V2).unwrap_err();
-    assert!(err.to_string().contains("is a DB V3 artifact"));
+    require_schema_marker(&artifact).unwrap();
     assert!(matches!(
         refuse_stale_schema_marker(&artifact),
         Err(PipelineError::OutputExists(path)) if path == schema_marker_path(&artifact)
     ));
 
-    // A marker with other content is neither schema.
+    // A marker with other content is refused.
     std::fs::write(schema_marker_path(&artifact), b"2\n").unwrap();
-    for schema in [Schema::V2, Schema::V3] {
-        let err = require_schema_marker(&artifact, schema).unwrap_err();
-        assert!(err.to_string().contains("schema marker is not `3`"));
-    }
+    let err = require_schema_marker(&artifact).unwrap_err();
+    assert!(err.to_string().contains("schema marker is not `3`"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -241,17 +179,14 @@ fn files_without_script_keys_take_the_marker_of_their_records() {
     ] {
         let path = dir.join(file);
         assert_eq!(sibling_index_records(&path), Some(dir.join(records)));
-        require_sibling_schema_marker(&path, Schema::V2).unwrap();
-        assert!(require_sibling_schema_marker(&path, Schema::V3).is_err());
-        record_schema_marker(dir.join(records), Schema::V3).unwrap();
-        require_sibling_schema_marker(&path, Schema::V3).unwrap();
-        assert!(require_sibling_schema_marker(&path, Schema::V2).is_err());
+        assert!(require_sibling_schema_marker(&path).is_err());
+        record_schema_marker(dir.join(records)).unwrap();
+        require_sibling_schema_marker(&path).unwrap();
     }
-    // Any other name: DB V2 keeps accepting it, DB V3 cannot tell.
+    // Any other name cannot tell its schema.
     let other = dir.join("chunk-input");
     assert_eq!(sibling_index_records(&other), None);
-    require_sibling_schema_marker(&other, Schema::V2).unwrap();
-    let err = require_sibling_schema_marker(&other, Schema::V3).unwrap_err();
+    let err = require_sibling_schema_marker(&other).unwrap_err();
     assert!(err.to_string().contains("has no INDEX records beside it"));
     std::fs::remove_dir_all(dir).unwrap();
 }

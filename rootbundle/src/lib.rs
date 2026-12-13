@@ -4,7 +4,7 @@
 //! the Bitcoin Core `muhash` of the source UTXO set, and every
 //! build parameter that affects output bytes.
 //!
-//! Production trust is BuildEvidence v2 plus an optional SEV-SNP
+//! Production trust is BuildEvidence v3 plus an optional SEV-SNP
 //! report (see the repo README). The Ed25519 k-of-n wrapper remains
 //! available; BitcoinPIR clients pin evidence hashes rather than a
 //! builder-key quorum. The 2026-06 design note is PLAN.md.
@@ -26,11 +26,7 @@ pub use v3::BuildParamsV3;
 /// Domain-separation prefix for bundle signatures. Versioned: any change
 /// to the payload layout must bump both this tag and `PAYLOAD_VERSION`.
 pub const SIGNING_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/root-bundle/v1\0";
-pub const PARAMS_HASH_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-params/v1\0";
-pub const PARAMS_HASH_V2_DOMAIN: &[u8] = b"BPIR_BUILD_PARAMS_V2\0";
-pub const SEED_TAG_PREFIX_V1: &[u8] = b"BitcoinPIR/seed/v1/";
-/// Seed domain of DB V3 (32-byte SHA-256 script keys). A V3 database never
-/// shares a cuckoo or tag seed with the V2 database of the same anchor.
+/// Seed domain of DB V3 (32-byte SHA-256 script keys).
 pub const SEED_TAG_PREFIX_V2: &[u8] = b"BitcoinPIR/seed/v2/";
 
 /// Payload layout version (field of the payload itself).
@@ -155,57 +151,8 @@ pub mod seed_domain {
     pub const MERKLE_DATA_CUCKOO_MASTER: &str = "merkle/data/cuckoo/master";
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SnapshotSeeds {
-    pub index_master: u64,
-    pub chunk_master: u64,
-    pub index_tag: u64,
-    pub merkle_data_master: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeltaSeeds {
-    pub index_master: u64,
-    pub chunk_master: u64,
-    pub index_tag: u64,
-}
-
-impl SnapshotSeeds {
-    pub fn derive(anchor: &ChainAnchor) -> Self {
-        Self {
-            index_master: derive_snapshot_seed_u64(seed_domain::INDEX_CUCKOO_MASTER, anchor),
-            chunk_master: derive_snapshot_seed_u64(seed_domain::CHUNK_CUCKOO_MASTER, anchor),
-            index_tag: derive_snapshot_seed_u64(seed_domain::INDEX_TAG_FINGERPRINT, anchor),
-            merkle_data_master: derive_snapshot_seed_u64(
-                seed_domain::MERKLE_DATA_CUCKOO_MASTER,
-                anchor,
-            ),
-        }
-    }
-}
-
-impl DeltaSeeds {
-    pub fn derive(anchor: &DeltaAnchor) -> Self {
-        Self {
-            index_master: derive_delta_seed_u64(seed_domain::INDEX_CUCKOO_MASTER, anchor),
-            chunk_master: derive_delta_seed_u64(seed_domain::CHUNK_CUCKOO_MASTER, anchor),
-            index_tag: derive_delta_seed_u64(seed_domain::INDEX_TAG_FINGERPRINT, anchor),
-        }
-    }
-}
-
-pub fn derive_snapshot_seed_u64(domain: &str, anchor: &ChainAnchor) -> u64 {
-    let bytes = tagged_snapshot_seed_hash(domain, anchor);
-    u64::from_le_bytes(bytes[..8].try_into().unwrap())
-}
-
-pub fn derive_delta_seed_u64(domain: &str, anchor: &DeltaAnchor) -> u64 {
-    let bytes = tagged_delta_seed_hash(domain, anchor);
-    u64::from_le_bytes(bytes[..8].try_into().unwrap())
-}
-
-/// [`derive_snapshot_seed_u64`] in the DB V3 seed domain
-/// ([`SEED_TAG_PREFIX_V2`]).
+/// Seed of `domain` for a snapshot table at `anchor`, in the DB V3 seed
+/// domain ([`SEED_TAG_PREFIX_V2`]).
 pub fn derive_snapshot_seed_u64_v3(domain: &str, anchor: &ChainAnchor) -> u64 {
     let bytes = tagged_seed_hash_with_prefix(domain, SEED_TAG_PREFIX_V2, |h| {
         absorb_snapshot_anchor(h, anchor)
@@ -213,21 +160,13 @@ pub fn derive_snapshot_seed_u64_v3(domain: &str, anchor: &ChainAnchor) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
 
-/// [`derive_delta_seed_u64`] in the DB V3 seed domain
+/// Seed of `domain` for a delta table at `anchor`, in the DB V3 seed domain
 /// ([`SEED_TAG_PREFIX_V2`]).
 pub fn derive_delta_seed_u64_v3(domain: &str, anchor: &DeltaAnchor) -> u64 {
     let bytes = tagged_seed_hash_with_prefix(domain, SEED_TAG_PREFIX_V2, |h| {
         absorb_delta_anchor(h, anchor)
     });
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
-}
-
-fn tagged_snapshot_seed_hash(domain: &str, anchor: &ChainAnchor) -> [u8; 32] {
-    tagged_seed_hash(domain, |h| absorb_snapshot_anchor(h, anchor))
-}
-
-fn tagged_delta_seed_hash(domain: &str, anchor: &DeltaAnchor) -> [u8; 32] {
-    tagged_seed_hash(domain, |h| absorb_delta_anchor(h, anchor))
 }
 
 fn absorb_snapshot_anchor(h: &mut Sha256, anchor: &ChainAnchor) {
@@ -242,10 +181,6 @@ fn absorb_delta_anchor(h: &mut Sha256, anchor: &DeltaAnchor) {
     h.update(anchor.from.block_hash);
     h.update(anchor.to.height.to_le_bytes());
     h.update(anchor.to.block_hash);
-}
-
-fn tagged_seed_hash(domain: &str, absorb: impl FnOnce(&mut Sha256)) -> [u8; 32] {
-    tagged_seed_hash_with_prefix(domain, SEED_TAG_PREFIX_V1, absorb)
 }
 
 fn tagged_seed_hash_with_prefix(
@@ -272,281 +207,6 @@ fn tagged_seed_hash_with_prefix(
 pub struct NamedRoot {
     pub label: String,
     pub root: [u8; 32],
-}
-
-/// Canonical layout parameters for one cuckoo/PBC table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TableParamsV1 {
-    pub k: u16,
-    pub pbc_num_hashes: u16,
-    pub bins_per_table: u32,
-    pub slots_per_bin: u16,
-    pub cuckoo_num_hashes: u16,
-    pub slot_size: u16,
-    pub dpf_n: u8,
-    pub magic: u64,
-    pub header_size: u16,
-    pub has_tag_seed: bool,
-}
-
-/// Versioned build/layout parameters committed by `params_hash`.
-///
-/// These are the knobs that change the interpretation of Merkle roots and
-/// query/proof bytes. Filter knobs (`dust_threshold_sats`,
-/// `max_utxos_per_spk`) are separate first-class bundle fields, not hidden
-/// inside this hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuildParamsV1 {
-    pub flat_utxo_entry_size: u16,
-    pub script_hash_size: u16,
-    pub txid_size: u16,
-    pub index_record_size: u16,
-    pub chunk_size: u16,
-    pub chunks_per_unit: u16,
-    pub index: TableParamsV1,
-    pub chunk: TableParamsV1,
-    pub onion_entry_size: u32,
-    pub onion_index_record_size: u16,
-    pub onion_index_slot_size: u16,
-    pub onion_index_slots_per_bin: u16,
-    pub onion_chunk_k: u16,
-    pub merkle_arity: u16,
-    pub merkle_hash_bytes: u16,
-    /// Zero documents the Phase-4 decision to remove M=16 chunk-Merkle
-    /// item-count padding.
-    pub chunk_merkle_item_pad: u16,
-}
-
-impl BuildParamsV1 {
-    /// Current production-ish defaults, with the sizing values that vary by
-    /// database instance passed explicitly.
-    pub fn current_snapshot(
-        index_bins_per_table: u32,
-        chunk_bins_per_table: u32,
-        onion_entry_size: u32,
-    ) -> Self {
-        let onion_index_slot_size = 15;
-        Self {
-            flat_utxo_entry_size: 68,
-            script_hash_size: 20,
-            txid_size: 32,
-            index_record_size: 25,
-            chunk_size: 40,
-            chunks_per_unit: 1,
-            index: TableParamsV1 {
-                k: 75,
-                pbc_num_hashes: 3,
-                bins_per_table: index_bins_per_table,
-                slots_per_bin: 4,
-                cuckoo_num_hashes: 2,
-                slot_size: 13,
-                dpf_n: compute_dpf_n(index_bins_per_table),
-                magic: 0xBA7C_C000_C000_0004,
-                header_size: 40,
-                has_tag_seed: true,
-            },
-            chunk: TableParamsV1 {
-                k: 80,
-                pbc_num_hashes: 3,
-                bins_per_table: chunk_bins_per_table,
-                slots_per_bin: 3,
-                cuckoo_num_hashes: 2,
-                slot_size: 44,
-                dpf_n: compute_dpf_n(chunk_bins_per_table),
-                magic: 0xBA7C_C000_C000_0002,
-                header_size: 32,
-                has_tag_seed: false,
-            },
-            onion_entry_size,
-            onion_index_record_size: 27,
-            onion_index_slot_size,
-            onion_index_slots_per_bin: (onion_entry_size / onion_index_slot_size as u32) as u16,
-            onion_chunk_k: 80,
-            merkle_arity: 8,
-            merkle_hash_bytes: 32,
-            chunk_merkle_item_pad: 0,
-        }
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(160);
-        put_bytes(&mut out, &1u16.to_le_bytes());
-        put_bytes(&mut out, &self.flat_utxo_entry_size.to_le_bytes());
-        put_bytes(&mut out, &self.script_hash_size.to_le_bytes());
-        put_bytes(&mut out, &self.txid_size.to_le_bytes());
-        put_bytes(&mut out, &self.index_record_size.to_le_bytes());
-        put_bytes(&mut out, &self.chunk_size.to_le_bytes());
-        put_bytes(&mut out, &self.chunks_per_unit.to_le_bytes());
-        self.index.encode_into(&mut out);
-        self.chunk.encode_into(&mut out);
-        put_bytes(&mut out, &self.onion_entry_size.to_le_bytes());
-        put_bytes(&mut out, &self.onion_index_record_size.to_le_bytes());
-        put_bytes(&mut out, &self.onion_index_slot_size.to_le_bytes());
-        put_bytes(&mut out, &self.onion_index_slots_per_bin.to_le_bytes());
-        put_bytes(&mut out, &self.onion_chunk_k.to_le_bytes());
-        put_bytes(&mut out, &self.merkle_arity.to_le_bytes());
-        put_bytes(&mut out, &self.merkle_hash_bytes.to_le_bytes());
-        put_bytes(&mut out, &self.chunk_merkle_item_pad.to_le_bytes());
-        out
-    }
-
-    pub fn params_hash(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(PARAMS_HASH_DOMAIN);
-        h.update(self.encode());
-        h.finalize().into()
-    }
-}
-
-/// Complete, typed OnionPIR query layout committed by database proof v2.
-///
-/// V2 deliberately embeds every V1 field rather than hashing an unsigned
-/// extension.  The final three values are the production query dimensions
-/// that could previously only be learned from an untrusted server-info
-/// response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuildParamsV2 {
-    pub base: BuildParamsV1,
-    pub onion_total_packed_entries: u32,
-    pub onion_index_bins_per_table: u32,
-    pub onion_chunk_bins_per_table: u32,
-}
-
-impl BuildParamsV2 {
-    pub fn current_snapshot(
-        index_bins_per_table: u32,
-        chunk_bins_per_table: u32,
-        onion_entry_size: u32,
-        onion_total_packed_entries: u32,
-        onion_index_bins_per_table: u32,
-        onion_chunk_bins_per_table: u32,
-    ) -> Self {
-        Self {
-            base: BuildParamsV1::current_snapshot(
-                index_bins_per_table,
-                chunk_bins_per_table,
-                onion_entry_size,
-            ),
-            onion_total_packed_entries,
-            onion_index_bins_per_table,
-            onion_chunk_bins_per_table,
-        }
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = self.base.encode();
-        out[0..2].copy_from_slice(&2u16.to_le_bytes());
-        put_bytes(&mut out, &self.onion_total_packed_entries.to_le_bytes());
-        put_bytes(&mut out, &self.onion_index_bins_per_table.to_le_bytes());
-        put_bytes(&mut out, &self.onion_chunk_bins_per_table.to_le_bytes());
-        out
-    }
-
-    /// Decode the fixed-width canonical representation. Unknown versions,
-    /// invalid booleans, truncation, and trailing bytes are all rejected.
-    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
-        struct Reader<'a> {
-            bytes: &'a [u8],
-            pos: usize,
-        }
-        impl Reader<'_> {
-            fn take<const N: usize>(&mut self) -> Result<[u8; N], &'static str> {
-                let end = self.pos.checked_add(N).ok_or("parameter length overflow")?;
-                let value = self
-                    .bytes
-                    .get(self.pos..end)
-                    .ok_or("truncated build parameters")?;
-                self.pos = end;
-                Ok(value.try_into().unwrap())
-            }
-            fn u8(&mut self) -> Result<u8, &'static str> {
-                Ok(self.take::<1>()?[0])
-            }
-            fn u16(&mut self) -> Result<u16, &'static str> {
-                Ok(u16::from_le_bytes(self.take()?))
-            }
-            fn u32(&mut self) -> Result<u32, &'static str> {
-                Ok(u32::from_le_bytes(self.take()?))
-            }
-            fn u64(&mut self) -> Result<u64, &'static str> {
-                Ok(u64::from_le_bytes(self.take()?))
-            }
-            fn table(&mut self) -> Result<TableParamsV1, &'static str> {
-                let value = TableParamsV1 {
-                    k: self.u16()?,
-                    pbc_num_hashes: self.u16()?,
-                    bins_per_table: self.u32()?,
-                    slots_per_bin: self.u16()?,
-                    cuckoo_num_hashes: self.u16()?,
-                    slot_size: self.u16()?,
-                    dpf_n: self.u8()?,
-                    magic: self.u64()?,
-                    header_size: self.u16()?,
-                    has_tag_seed: match self.u8()? {
-                        0 => false,
-                        1 => true,
-                        _ => return Err("invalid has_tag_seed boolean"),
-                    },
-                };
-                Ok(value)
-            }
-        }
-
-        let mut r = Reader { bytes, pos: 0 };
-        if r.u16()? != 2 {
-            return Err("unsupported build parameters version");
-        }
-        let base = BuildParamsV1 {
-            flat_utxo_entry_size: r.u16()?,
-            script_hash_size: r.u16()?,
-            txid_size: r.u16()?,
-            index_record_size: r.u16()?,
-            chunk_size: r.u16()?,
-            chunks_per_unit: r.u16()?,
-            index: r.table()?,
-            chunk: r.table()?,
-            onion_entry_size: r.u32()?,
-            onion_index_record_size: r.u16()?,
-            onion_index_slot_size: r.u16()?,
-            onion_index_slots_per_bin: r.u16()?,
-            onion_chunk_k: r.u16()?,
-            merkle_arity: r.u16()?,
-            merkle_hash_bytes: r.u16()?,
-            chunk_merkle_item_pad: r.u16()?,
-        };
-        let decoded = Self {
-            base,
-            onion_total_packed_entries: r.u32()?,
-            onion_index_bins_per_table: r.u32()?,
-            onion_chunk_bins_per_table: r.u32()?,
-        };
-        if r.pos != bytes.len() {
-            return Err("trailing build parameter bytes");
-        }
-        Ok(decoded)
-    }
-
-    pub fn params_hash(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(PARAMS_HASH_V2_DOMAIN);
-        h.update(self.encode());
-        h.finalize().into()
-    }
-}
-
-impl TableParamsV1 {
-    fn encode_into(&self, out: &mut Vec<u8>) {
-        put_bytes(out, &self.k.to_le_bytes());
-        put_bytes(out, &self.pbc_num_hashes.to_le_bytes());
-        put_bytes(out, &self.bins_per_table.to_le_bytes());
-        put_bytes(out, &self.slots_per_bin.to_le_bytes());
-        put_bytes(out, &self.cuckoo_num_hashes.to_le_bytes());
-        put_bytes(out, &self.slot_size.to_le_bytes());
-        out.push(self.dpf_n);
-        put_bytes(out, &self.magic.to_le_bytes());
-        put_bytes(out, &self.header_size.to_le_bytes());
-        out.push(u8::from(self.has_tag_seed));
-    }
 }
 
 pub fn compute_dpf_n(bins_per_table: u32) -> u8 {
@@ -899,7 +559,9 @@ mod tests {
     }
 
     fn payload() -> RootBundlePayload {
-        let params_hash = BuildParamsV1::current_snapshot(565_684, 1_064_454, 3_328).params_hash();
+        let params_hash =
+            BuildParamsV3::current(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572)
+                .params_hash();
         RootBundlePayload {
             network_magic: [0xf9, 0xbe, 0xb4, 0xd9],
             build_kind: BuildKind::Snapshot,
@@ -1074,51 +736,6 @@ mod tests {
     }
 
     #[test]
-    fn build_params_canonical_hash_surface() {
-        let p = BuildParamsV1::current_snapshot(565_684, 1_064_454, 3_328);
-        assert_eq!(p.index.dpf_n, 20);
-        assert_eq!(p.chunk.dpf_n, 21);
-        assert_eq!(p.onion_index_slots_per_bin, 221);
-        assert_eq!(p.encode().len(), 84);
-        assert_eq!(
-            hex::encode(p.params_hash()),
-            "5138dd0d022c4bbb386860a56fb0fd837e4cd947ed71cbbeab058023b839ec12"
-        );
-
-        let same = BuildParamsV1::current_snapshot(565_684, 1_064_454, 3_328);
-        let different_bins = BuildParamsV1::current_snapshot(565_685, 1_064_454, 3_328);
-        let different_onion = BuildParamsV1::current_snapshot(565_684, 1_064_454, 3_840);
-        assert_eq!(p.params_hash(), same.params_hash());
-        assert_ne!(p.params_hash(), different_bins.params_hash());
-        assert_ne!(p.params_hash(), different_onion.params_hash());
-    }
-
-    #[test]
-    fn build_params_v2_canonical_hash_and_roundtrip() {
-        let p = BuildParamsV2::current_snapshot(
-            565_684, 1_064_454, 3_328, 1_234_567, 612_345, 1_345_678,
-        );
-        assert_eq!(p.encode().len(), 96);
-        assert_eq!(BuildParamsV2::decode(&p.encode()).unwrap(), p);
-        assert_eq!(
-            hex::encode(p.params_hash()),
-            "da2d3ad06596a646c8a9c516a904d1d79d8fbb8df0591a8a8f3135283d88592c"
-        );
-
-        let mut trailing = p.encode();
-        trailing.push(0);
-        assert_eq!(
-            BuildParamsV2::decode(&trailing),
-            Err("trailing build parameter bytes")
-        );
-        let different_total = BuildParamsV2 {
-            onion_total_packed_entries: p.onion_total_packed_entries + 1,
-            ..p
-        };
-        assert_ne!(p.params_hash(), different_total.params_hash());
-    }
-
-    #[test]
     fn dpf_n_matches_pir_core_cases() {
         assert_eq!(compute_dpf_n(0), 1);
         assert_eq!(compute_dpf_n(1), 1);
@@ -1146,29 +763,9 @@ mod tests {
         assert!(ChainAnchor::from_bytes(&[0u8; 37]).is_err());
     }
 
-    #[test]
-    fn snapshot_seed_vectors_match_pir_core_rule() {
-        let anchor = ChainAnchor {
-            block_hash: [0xab; 32],
-            height: 950_000,
-        };
-        let seeds = SnapshotSeeds::derive(&anchor);
-        assert_eq!(seeds.index_master, 0xe919_b727_bd4e_852b);
-        assert_eq!(seeds.chunk_master, 0x9ef8_8b24_8bd6_1a6e);
-        assert_eq!(seeds.index_tag, 0xb72a_9d06_a468_37d6);
-        assert_eq!(seeds.merkle_data_master, 0xbbf0_9e2f_95d1_e02c);
-
-        let mut different_height = anchor;
-        different_height.height += 1;
-        assert_ne!(
-            SnapshotSeeds::derive(&different_height).index_master,
-            seeds.index_master
-        );
-    }
-
     /// The DB V3 seed domain. Expected values come from an independent
-    /// implementation of the rule (the one that also reproduces the V1
-    /// vectors above), and equal `pir_core::seeds` in the BitcoinPIR repo.
+    /// implementation of the rule, and equal `pir_core::seeds` in the
+    /// BitcoinPIR repo.
     #[test]
     fn db_v3_seed_vectors_use_their_own_domain() {
         let anchor = ChainAnchor {
@@ -1213,15 +810,5 @@ mod tests {
             delta(seed_domain::INDEX_TAG_FINGERPRINT),
             0x6deb_578e_516d_328d
         );
-
-        // Never the V2 seed of the same anchor.
-        for domain in [
-            seed_domain::INDEX_CUCKOO_MASTER,
-            seed_domain::CHUNK_CUCKOO_MASTER,
-            seed_domain::INDEX_TAG_FINGERPRINT,
-        ] {
-            assert_ne!(snapshot(domain), derive_snapshot_seed_u64(domain, &anchor));
-            assert_ne!(delta(domain), derive_delta_seed_u64(domain, &delta_anchor));
-        }
     }
 }

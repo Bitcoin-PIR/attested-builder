@@ -5,8 +5,10 @@ root bundles, Nitro/TDX, client strict mode). What the repo actually
 produces, and what it deliberately does not, is in [README.md](README.md).
 
 Do not treat Phase 2–4 below as a backlog that means a backend is
-unattested. Production trust is BuildEvidence v2 + SEV-SNP report-data
-binding, consumed by BitcoinPIR pin tables.
+unattested. Production trust is BuildEvidence v3 (DB V3, the only
+format the builder builds) + SEV-SNP report-data binding, consumed by
+BitcoinPIR pin tables. The stage, schema and evidence descriptions below
+are those of 2026-06.
 
 Status when written: Phase 0 started 2026-06-12. Owner decision log at
 the bottom.

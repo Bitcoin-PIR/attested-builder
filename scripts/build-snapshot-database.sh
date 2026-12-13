@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
-# Build a deterministic BitcoinPIR database from one Core dumptxoutset snapshot.
+# Build a deterministic BitcoinPIR DB V3 database from one Core dumptxoutset
+# snapshot.
 #
 # This is the host/TEE boundary script:
 #   snapshot.dat + expected Core MuHash -> flat UTXO set -> PIR database files
-#   -> root-bundle payload -> optional TEE/local signature -> manifests.
+#   -> root-bundle payload -> optional TEE/local signature -> manifests
+#   -> BuildEvidence v3.
 #
-# OnionPIR: this script produces the raw Onion tables (packed entries, index
-# bins, cuckoo tables, leaf hashes, Merkle roots, sibling rows) and binds them.
-# The NTT-form tables an OnionPIR server reads are a deterministic function of
-# those files and of the server's FHE parameters; the serving host derives
-# them (BitcoinPIR `onion_prepare`). They are not built or attested here.
+# DB V3: 32-byte SHA-256 script keys, keyed 8-byte tags, and the OnionPIR
+# Merkle paths stored in the bins. A DB V3 build is a full build: it stages
+# server-db/ and is attested by BuildEvidence version 3.
+#
+# OnionPIR: this script produces the raw Onion tables (packed entries and
+# index bins with their Merkle paths, cuckoo tables, Merkle tree-tops and
+# roots) and binds them. The NTT-form tables an OnionPIR server reads are a
+# deterministic function of those files and of the server's FHE parameters;
+# the serving host derives them (BitcoinPIR `onion_prepare`). They are not
+# built or attested here.
 #
 # Required environment:
 #   SNAPSHOT          Core dumptxoutset v2 snapshot path.
@@ -18,13 +25,8 @@
 #   ANCHOR_HEIGHT     Snapshot block height.
 #
 # Common optional environment:
-#   DB_SCHEMA         2 (default): 20-byte HASH160 script keys. 3: DB V3,
-#                     32-byte SHA-256 script keys, keyed 8-byte tags and the
-#                     OnionPIR Merkle paths stored in the bins. Every stage
-#                     that depends on the key width takes --schema-v3 from
-#                     this one switch and refuses inputs of the other schema.
-#                     DB V3 is a native full build with BuildEvidence v3:
-#                     ROOTS_ONLY=1 and BUILD_EVIDENCE_VERSION=1/2 are refused.
+#   DB_SCHEMA         Unset or 3: DB V3, the only schema. Any other value is
+#                     refused.
 #   OUT_DIR           Output directory. Must not exist, or must be empty.
 #   CORE_VERSION      Receipt-only version string, default "unknown".
 #   ONION_ENTRY_SIZE  Bytes of one OnionPIR bin (a database-format constant).
@@ -40,16 +42,13 @@
 #   REFERENCE_DATABASE_MANIFEST      Optional manifest to diff against.
 #   REFERENCE_ALL_ARTIFACTS_MANIFEST Optional manifest to diff against.
 #   STAGE_SERVER_DB   1 to hardlink/copy server-loadable files to server-db/
-#                     and write server-db/MANIFEST.toml. Default 1.
+#                     and write server-db/MANIFEST.toml. Default 1; required.
 #   SERVER_DB_DIR     Optional server DB staging dir. Default OUT_DIR/server-db.
-#   ROOTS_ONLY        1 to keep only Merkle roots, root payload, evidence,
-#                     quote, and small metadata. This is the TEE proof mode:
-#                     it does not stage a server-loadable DB. Default 0.
+#   ROOTS_ONLY        Unset or 0. A DB V3 build is a full build; a truthy
+#                     value is refused.
 #   WRITE_BUILD_EVIDENCE 1 to write canonical build-evidence.bin and
 #                     build-evidence.report-data. Default 1.
-#   BUILD_EVIDENCE_VERSION 1 for the legacy roots-only/v1-compatible path;
-#                     2 for a native full-build v2 snapshot (default 1).
-#                     With DB_SCHEMA=3 it is 3, the only value accepted.
+#   BUILD_EVIDENCE_VERSION Unset or 3, the only version accepted.
 #   BUILDER_GIT_COMMIT   Builder source revision to record. Default current git
 #                     HEAD with "-dirty" suffix if tracked files differ.
 #   TEE_PLATFORM      Evidence-only platform label, e.g. none, sev-snp, tdx.
@@ -73,7 +72,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
 usage() {
-    sed -n '1,69p' "$0" >&2
+    sed -n '1,67p' "$0" >&2
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -144,24 +143,11 @@ is_truthy() {
     esac
 }
 
-remove_roots_only_files() {
-    if ! is_truthy "$ROOTS_ONLY"; then
-        return
-    fi
-
-    local path
-    for path in "$@"; do
-        if [[ -e "$path" ]]; then
-            rm -f -- "$path"
-        fi
-    done
-}
-
 # Only called for outputs of successful stages in this fresh OUT_DIR. Keep
-# the snapshot, Direct ORAM inputs, and the raw Onion tables: the v2 scanner
-# reads them and server-db/ serves them.
+# the snapshot, Direct ORAM inputs, and the raw Onion tables: the evidence
+# scanner reads them and server-db/ serves them.
 prune_intermediates() {
-    if [[ "$PRUNE_INTERMEDIATES" != "1" ]] || is_truthy "$ROOTS_ONLY"; then
+    if [[ "$PRUNE_INTERMEDIATES" != "1" ]]; then
         return
     fi
     local after=$1
@@ -181,8 +167,8 @@ prune_intermediates() {
         # describe a file that is still present after interruption.
         printf '%s\t%s\t%s\t%s\n' "$name" "$bytes" "$digest" "$after" >> "$OUT_DIR/pruned-intermediates.tsv"
         rm -- "$path"
-        # A DB V3 marker goes with the records it describes; build.env keeps
-        # the schema for a rebuild.
+        # The DB V3 marker goes with the records it describes; build.env
+        # keeps the schema for a rebuild.
         rm -f -- "$path.schema"
         printf 'pruned_intermediate=%s bytes=%s after=%s\n' "$name" "$bytes" "$after" | tee -a "$SUMMARY"
     done
@@ -354,46 +340,6 @@ write_server_db_manifest() {
     rm -f "$files_list"
 }
 
-write_roots_only_manifest() {
-    local out_dir=$1
-    local server_dir=$2
-    mkdir -p "$server_dir"
-    local out="$server_dir/MANIFEST.toml"
-    local tmp="$server_dir/.MANIFEST.toml.$$"
-    local bucket_root
-    local onion_root
-    bucket_root=$(kv "$LOG_DIR/05-build-bucket-merkle.out" "super_root")
-    onion_root=$(kv "$LOG_DIR/09-build-onion-merkle.out" "super_root")
-    [[ -n "$bucket_root" ]] || fail "could not parse bucket super root"
-    [[ -n "$onion_root" ]] || fail "could not parse onion super root"
-    {
-        printf '# Auto-generated by attested-builder roots-only mode; do not hand-edit.\n'
-        printf '# This is NOT a server-loadable database manifest.\n'
-        printf '\n'
-        printf '[manifest]\n'
-        printf 'version = 1\n'
-        printf 'kind = "roots-only"\n'
-        printf 'server_loadable = false\n'
-        printf '\n'
-        printf '[roots]\n'
-        printf 'bucket_super_root = "%s"\n' "$bucket_root"
-        printf 'onion_super_root = "%s"\n' "$onion_root"
-        printf '\n'
-        printf '[files]\n'
-        for rel in \
-            chain_anchor.bin \
-            merkle_bucket_root.bin \
-            merkle_onion_root.bin \
-            root-bundle-payload.bin; do
-            if [[ -f "$out_dir/$rel" ]]; then
-                printf '"%s" = "%s"\n' "$rel" "$(hash_one "$out_dir/$rel")"
-            fi
-        done
-    } > "$tmp"
-    mv -f "$tmp" "$out"
-    chmod 0644 "$out"
-}
-
 stage_server_db() {
     local out_dir=$1
     local server_dir=$2
@@ -412,41 +358,26 @@ stage_server_db() {
             fail "refusing to stage legacy NTT-form Onion artifact in raw server-db layout: $out_dir/$ntt_rel"
     done
 
+    # The bins carry their Merkle paths. There are no bin hashes and no
+    # sibling rows (the DB V2 Onion Merkle), and none may be staged.
+    local v2_rel
+    for v2_rel in \
+        onion_data_bin_hashes.bin \
+        onion_index_bin_hashes.bin \
+        merkle_onion_sib_rows_data.bin \
+        merkle_onion_sib_rows_index.bin; do
+        [[ ! -e "$out_dir/$v2_rel" ]] ||
+            fail "refusing to stage DB V2 Onion artifact in a DB V3 server-db: $out_dir/$v2_rel"
+    done
     local raw_onion_files=(
         onion_chunk_cuckoo.bin
-        onion_data_bin_hashes.bin
-        onion_index_bin_hashes.bin
         onion_index_bins.bin
         onion_index_meta.bin
         onion_packed_entries.bin
         merkle_onion_root.bin
         merkle_onion_roots.bin
-        merkle_onion_sib_rows_data.bin
-        merkle_onion_sib_rows_index.bin
         merkle_onion_tree_tops.bin
     )
-    if [[ "$DB_SCHEMA" == "3" ]]; then
-        # DB V3: the bins carry their Merkle paths. There are no bin hashes
-        # and no sibling rows, and none may be staged from a DB V2 build.
-        local v2_rel
-        for v2_rel in \
-            onion_data_bin_hashes.bin \
-            onion_index_bin_hashes.bin \
-            merkle_onion_sib_rows_data.bin \
-            merkle_onion_sib_rows_index.bin; do
-            [[ ! -e "$out_dir/$v2_rel" ]] ||
-                fail "refusing to stage DB V2 Onion artifact in a DB V3 server-db: $out_dir/$v2_rel"
-        done
-        raw_onion_files=(
-            onion_chunk_cuckoo.bin
-            onion_index_bins.bin
-            onion_index_meta.bin
-            onion_packed_entries.bin
-            merkle_onion_root.bin
-            merkle_onion_roots.bin
-            merkle_onion_tree_tops.bin
-        )
-    fi
     local fixed_files=(
         chain_anchor.bin
         batch_pir_cuckoo.bin
@@ -484,16 +415,9 @@ stage_direct_oram_inputs() {
     local index_src="$out_dir/utxo_chunks_index_nodust.bin"
     local chunk_src="$out_dir/utxo_chunks_nodust.bin"
     local index_bytes chunk_bytes index_records chunk_records
-    # DB V3: 32-byte script keys, 37-byte INDEX records, [direct_oram] version 2.
-    local index_record_size=25 direct_version=1 script_hash_len=
-    if [[ "$DB_SCHEMA" == "3" ]]; then
-        index_record_size=37
-        direct_version=2
-        script_hash_len=32
-        [[ -f "$index_src.schema" ]] || fail "Direct ORAM INDEX source is not marked DB V3: $index_src"
-    else
-        [[ ! -e "$index_src.schema" ]] || fail "Direct ORAM INDEX source is a DB V3 artifact: $index_src"
-    fi
+    # 32-byte script keys, 37-byte INDEX records, [direct_oram] version 2.
+    local index_record_size=37 direct_version=2 script_hash_len=32
+    [[ -f "$index_src.schema" ]] || fail "Direct ORAM INDEX source is not marked DB V3: $index_src"
 
     [[ -f "$index_src" ]] || fail "Direct ORAM source missing: $index_src"
     [[ -f "$chunk_src" ]] || fail "Direct ORAM source missing: $chunk_src"
@@ -501,10 +425,8 @@ stage_direct_oram_inputs() {
     mkdir -p "$direct_dir"
     link_or_copy "$index_src" "$direct_dir/utxo_chunks_index_nodust.bin"
     link_or_copy "$chunk_src" "$direct_dir/utxo_chunks_nodust.bin"
-    if [[ "$DB_SCHEMA" == "3" ]]; then
-        # The marker travels with the records it describes.
-        link_or_copy "$index_src.schema" "$direct_dir/utxo_chunks_index_nodust.bin.schema"
-    fi
+    # The marker travels with the records it describes.
+    link_or_copy "$index_src.schema" "$direct_dir/utxo_chunks_index_nodust.bin.schema"
     {
         printf '%s  %s\n' "$(hash_one "$direct_dir/utxo_chunks_index_nodust.bin")" utxo_chunks_index_nodust.bin
         printf '%s  %s\n' "$(hash_one "$direct_dir/utxo_chunks_nodust.bin")" utxo_chunks_nodust.bin
@@ -537,7 +459,7 @@ stage_direct_oram_inputs() {
         /^\[files\]$/ {
             print "[direct_oram]"
             print "version = " direct_version
-            if (script_hash_len != "") print "script_hash_len = " script_hash_len
+            print "script_hash_len = " script_hash_len
             print "index_sha256 = \"" index_sha256 "\""
             print "index_bytes = " index_bytes
             print "index_records = " index_records
@@ -572,6 +494,14 @@ diff_manifest_if_requested() {
     printf '%s_manifest_matches=%s\n' "$label" "$expected" | tee -a "$SUMMARY"
 }
 
+# DB V3 is the only schema: DB_SCHEMA may be unset or 3.
+require_db_v3() {
+    case "${DB_SCHEMA:-3}" in
+        3) DB_SCHEMA=3 ;;
+        *) fail "DB_SCHEMA must be 3 (DB V3 is the only schema), got: $DB_SCHEMA" ;;
+    esac
+}
+
 if [[ "${1:-}" == "file-bytes" ]]; then
     [[ $# -eq 2 ]] || fail "usage: $0 file-bytes <path>"
     file_bytes "$2"
@@ -585,13 +515,12 @@ if [[ "${1:-}" == "stage-server-db" ]]; then
     OUT_DIR=$2
     SERVER_DB_DIR=${3:-"$OUT_DIR/server-db"}
     [[ -d "$OUT_DIR" ]] || fail "build output directory does not exist: $OUT_DIR"
+    require_db_v3
     # The schema of an existing build is the one its build.env records.
     recorded_schema=
     [[ ! -f "$OUT_DIR/build.env" ]] || recorded_schema=$(kv "$OUT_DIR/build.env" db_schema)
-    DB_SCHEMA=${DB_SCHEMA:-${recorded_schema:-2}}
-    [[ "$DB_SCHEMA" == "2" || "$DB_SCHEMA" == "3" ]] || fail "DB_SCHEMA must be 2 or 3"
-    [[ "$DB_SCHEMA" == "${recorded_schema:-2}" ]] ||
-        fail "DB_SCHEMA=$DB_SCHEMA does not match the build output (db_schema=${recorded_schema:-2})"
+    [[ "$recorded_schema" == "3" ]] ||
+        fail "$OUT_DIR is not a DB V3 build output (build.env db_schema=${recorded_schema:-none})"
     stage_server_db "$OUT_DIR" "$SERVER_DB_DIR"
     printf 'server_db_dir=%s\n' "$SERVER_DB_DIR"
     printf 'server_db_manifest=%s\n' "$SERVER_DB_DIR/MANIFEST.toml"
@@ -609,14 +538,7 @@ require_env ANCHOR_HEIGHT
 [[ "$NETWORK_MAGIC" =~ ^[0-9a-fA-F]{8}$ ]] || fail "NETWORK_MAGIC must be 8 hex chars"
 [[ "$ANCHOR_HEIGHT" =~ ^[0-9]+$ ]] || fail "ANCHOR_HEIGHT must be an integer"
 
-DB_SCHEMA=${DB_SCHEMA:-2}
-# An empty array is expanded as ${a[@]+"${a[@]}"}: under `set -u`, bash 3.2
-# (macOS) rejects a plain "${a[@]}" of an empty array as unbound.
-case "$DB_SCHEMA" in
-    2) SCHEMA_FLAG=() ;;
-    3) SCHEMA_FLAG=(--schema-v3) ;;
-    *) fail "DB_SCHEMA must be 2 or 3, got: $DB_SCHEMA" ;;
-esac
+require_db_v3
 CORE_VERSION=${CORE_VERSION:-unknown}
 ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-7680}
 PARTITIONS=${PARTITIONS:-4}
@@ -630,21 +552,15 @@ STAGE_SERVER_DB=${STAGE_SERVER_DB:-1}
 if is_truthy "${RUN_ONION_FFI:-0}"; then
     fail "RUN_ONION_FFI is gone: the NTT tables are derived on the serving host, not built here"
 fi
-if is_truthy "$ROOTS_ONLY"; then
-    STAGE_SERVER_DB=0
-fi
 WRITE_BUILD_EVIDENCE=${WRITE_BUILD_EVIDENCE:-1}
-if [[ "$DB_SCHEMA" == "3" ]]; then
-    # DB V3 has one contract: a full build attested by BuildEvidence v3.
-    BUILD_EVIDENCE_VERSION=${BUILD_EVIDENCE_VERSION:-3}
-    [[ "$BUILD_EVIDENCE_VERSION" == "3" ]] ||
-        fail "DB_SCHEMA=3 requires BUILD_EVIDENCE_VERSION=3, got: $BUILD_EVIDENCE_VERSION"
-    if is_truthy "$ROOTS_ONLY"; then
-        fail "DB_SCHEMA=3 requires a full snapshot build, not ROOTS_ONLY=1"
-    fi
-    is_truthy "$STAGE_SERVER_DB" || fail "DB_SCHEMA=3 requires STAGE_SERVER_DB=1"
+# DB V3 has one contract: a full build attested by BuildEvidence v3.
+BUILD_EVIDENCE_VERSION=${BUILD_EVIDENCE_VERSION:-3}
+[[ "$BUILD_EVIDENCE_VERSION" == "3" ]] ||
+    fail "BUILD_EVIDENCE_VERSION must be 3 (BuildEvidence v3 attests a DB V3 build), got: $BUILD_EVIDENCE_VERSION"
+if is_truthy "$ROOTS_ONLY"; then
+    fail "ROOTS_ONLY=$ROOTS_ONLY is refused: a DB V3 build is a full snapshot build"
 fi
-BUILD_EVIDENCE_VERSION=${BUILD_EVIDENCE_VERSION:-1}
+is_truthy "$STAGE_SERVER_DB" || fail "STAGE_SERVER_DB=1 is required: a DB V3 build stages server-db/"
 BUILDER_GIT_COMMIT=${BUILDER_GIT_COMMIT:-$(current_git_commit)}
 TEE_PLATFORM=${TEE_PLATFORM:-none}
 TEE_IMAGE_MEASUREMENT=${TEE_IMAGE_MEASUREMENT:-none}
@@ -656,15 +572,6 @@ SERVER_DB_DIR=${SERVER_DB_DIR:-"$OUT_DIR/server-db"}
 [[ "$PARTITIONS" =~ ^[1-9][0-9]*$ ]] || fail "PARTITIONS must be positive"
 [[ "$ISSUED_AT" =~ ^-?[0-9]+$ ]] || fail "ISSUED_AT must be an integer"
 [[ "$PRUNE_INTERMEDIATES" == "0" || "$PRUNE_INTERMEDIATES" == "1" ]] || fail "PRUNE_INTERMEDIATES must be 0 or 1"
-if [[ "$DB_SCHEMA" == "2" ]]; then
-    [[ "$BUILD_EVIDENCE_VERSION" != "3" ]] ||
-        fail "BUILD_EVIDENCE_VERSION=3 attests a DB V3 build: set DB_SCHEMA=3"
-    [[ "$BUILD_EVIDENCE_VERSION" == "1" || "$BUILD_EVIDENCE_VERSION" == "2" ]] ||
-        fail "BUILD_EVIDENCE_VERSION must be 1 or 2"
-fi
-if [[ "$BUILD_EVIDENCE_VERSION" == "2" ]] && is_truthy "$ROOTS_ONLY"; then
-    fail "BUILD_EVIDENCE_VERSION=2 requires a full snapshot build, not ROOTS_ONLY=1"
-fi
 DIRECT_ORAM_INDEX_SLOTS_PER_BIN=${DIRECT_ORAM_INDEX_SLOTS_PER_BIN:-4}
 DIRECT_ORAM_INDEX_HASH_FNS=${DIRECT_ORAM_INDEX_HASH_FNS:-2}
 DIRECT_ORAM_INDEX_LOAD_FACTOR_PPB=${DIRECT_ORAM_INDEX_LOAD_FACTOR_PPB:-950000000}
@@ -697,10 +604,7 @@ ENV_FILE="$OUT_DIR/build.env"
     printf 'builder_git_commit=%s\n' "$BUILDER_GIT_COMMIT"
     printf 'tee_platform=%s\n' "$TEE_PLATFORM"
     printf 'tee_image_measurement=%s\n' "$TEE_IMAGE_MEASUREMENT"
-    # Absent for DB V2, whose build.env is unchanged.
-    if [[ "$DB_SCHEMA" == "3" ]]; then
-        printf 'db_schema=3\n'
-    fi
+    printf 'db_schema=3\n'
 } > "$ENV_FILE"
 cp "$ENV_FILE" "$SUMMARY"
 
@@ -726,144 +630,75 @@ run_step 01-materialize-utxo-set \
     "$EXPECTED_MUHASH" \
     "$OUT_DIR/utxo_set.bin" \
     "$ANCHOR_HEIGHT" \
-    "$OUT_DIR/chain_anchor.bin" \
-    ${SCHEMA_FLAG[@]+"${SCHEMA_FLAG[@]}"}
+    "$OUT_DIR/chain_anchor.bin"
 
 run_step 02-build-utxo-chunks \
-    "$BIN" build-utxo-chunks "$OUT_DIR/utxo_set.bin" "$OUT_DIR" "$PARTITIONS" \
-    ${SCHEMA_FLAG[@]+"${SCHEMA_FLAG[@]}"}
+    "$BIN" build-utxo-chunks "$OUT_DIR/utxo_set.bin" "$OUT_DIR" "$PARTITIONS"
 
 run_step 03-build-index-cuckoo \
     "$BIN" build-index-cuckoo \
     "$OUT_DIR/utxo_chunks_index_nodust.bin" \
     "$OUT_DIR/batch_pir_cuckoo.bin" \
-    --anchor "$OUT_DIR/chain_anchor.bin" \
-    ${SCHEMA_FLAG[@]+"${SCHEMA_FLAG[@]}"}
+    --anchor "$OUT_DIR/chain_anchor.bin"
 
 run_step 04-build-chunk-cuckoo \
     "$BIN" build-chunk-cuckoo \
     "$OUT_DIR/utxo_chunks_nodust.bin" \
     "$OUT_DIR/chunk_pir_cuckoo.bin" \
-    --anchor "$OUT_DIR/chain_anchor.bin" \
-    ${SCHEMA_FLAG[@]+"${SCHEMA_FLAG[@]}"}
+    --anchor "$OUT_DIR/chain_anchor.bin"
 
-bucket_merkle_args=(
-    "$BIN" build-bucket-merkle
-    "$OUT_DIR/batch_pir_cuckoo.bin"
-    "$OUT_DIR/chunk_pir_cuckoo.bin"
-    "$OUT_DIR"
-    ${SCHEMA_FLAG[@]+"${SCHEMA_FLAG[@]}"}
-)
-if is_truthy "$ROOTS_ONLY"; then
-    bucket_merkle_args+=(--root-only)
-fi
-run_step 05-build-bucket-merkle "${bucket_merkle_args[@]}"
-
-remove_roots_only_files \
-    "$OUT_DIR/utxo_chunks_index_nodust.bin" \
-    "$OUT_DIR/utxo_chunks_nodust.bin" \
-    "$OUT_DIR/top100_addresses.bin" \
-    "$OUT_DIR/whale_addresses.txt" \
+run_step 05-build-bucket-merkle \
+    "$BIN" build-bucket-merkle \
     "$OUT_DIR/batch_pir_cuckoo.bin" \
     "$OUT_DIR/chunk_pir_cuckoo.bin" \
-    "$OUT_DIR/merkle_bucket_tree_tops.bin" \
-    "$OUT_DIR/merkle_bucket_roots.bin" \
-    "$OUT_DIR"/merkle_bucket_index_sib_L*.bin \
-    "$OUT_DIR"/merkle_bucket_chunk_sib_L*.bin
+    "$OUT_DIR"
 
 run_step 06-build-onion-pack \
-    "$BIN" build-onion-pack "$OUT_DIR/utxo_set.bin" "$OUT_DIR" "$ONION_ENTRY_SIZE" \
-    ${SCHEMA_FLAG[@]+"${SCHEMA_FLAG[@]}"}
+    "$BIN" build-onion-pack "$OUT_DIR/utxo_set.bin" "$OUT_DIR" "$ONION_ENTRY_SIZE"
 
 prune_intermediates 06-build-onion-pack utxo_set.bin
-remove_roots_only_files "$OUT_DIR/utxo_set.bin"
 
 run_step 07-build-onion-data-cuckoo \
     "$BIN" build-onion-data-cuckoo \
     "$OUT_DIR/onion_packed_entries.bin" \
     "$OUT_DIR" \
     "$ONION_ENTRY_SIZE" \
-    --anchor "$OUT_DIR/chain_anchor.bin" \
-    ${SCHEMA_FLAG[@]+"${SCHEMA_FLAG[@]}"}
-
-remove_roots_only_files \
-    "$OUT_DIR/onion_packed_entries.bin" \
-    "$OUT_DIR/onion_chunk_cuckoo.bin"
+    --anchor "$OUT_DIR/chain_anchor.bin"
 
 run_step 08-build-onion-index-cuckoo \
     "$BIN" build-onion-index-cuckoo \
     "$OUT_DIR/onion_index.bin" \
     "$OUT_DIR" \
     "$ONION_ENTRY_SIZE" \
-    --anchor "$OUT_DIR/chain_anchor.bin" \
-    ${SCHEMA_FLAG[@]+"${SCHEMA_FLAG[@]}"}
+    --anchor "$OUT_DIR/chain_anchor.bin"
 
-remove_roots_only_files \
-    "$OUT_DIR/onion_index.bin" \
+# The Merkle paths are written into the INDEX bins and the packed entries in
+# place. Nothing may hash, link or stage those two files before this step:
+# their final bytes exist only after it.
+run_step 09-build-onion-merkle \
+    "$BIN" build-onion-merkle \
     "$OUT_DIR/onion_index_bins.bin" \
-    "$OUT_DIR/onion_index_meta.bin"
-
-onion_merkle_args=(
-    "$BIN" build-onion-merkle
-    "$OUT_DIR/onion_index_bin_hashes.bin"
-    "$OUT_DIR/onion_data_bin_hashes.bin"
-    "$OUT_DIR"
+    "$OUT_DIR/onion_packed_entries.bin" \
+    "$OUT_DIR" \
     "$ONION_ENTRY_SIZE"
-)
-if [[ "$DB_SCHEMA" == "3" ]]; then
-    # DB V3: the Merkle paths are written into the INDEX bins and the packed
-    # entries in place. Nothing may hash, link or stage those two files
-    # before this step: their final bytes exist only after it.
-    onion_merkle_args=(
-        "$BIN" build-onion-merkle --schema-v3
-        "$OUT_DIR/onion_index_bins.bin"
-        "$OUT_DIR/onion_packed_entries.bin"
-        "$OUT_DIR"
-        "$ONION_ENTRY_SIZE"
-    )
-fi
-if is_truthy "$ROOTS_ONLY"; then
-    onion_merkle_args+=(--root-only)
-fi
-run_step 09-build-onion-merkle "${onion_merkle_args[@]}"
 
-remove_roots_only_files \
-    "$OUT_DIR/onion_index_bin_hashes.bin" \
-    "$OUT_DIR/onion_data_bin_hashes.bin" \
-    "$OUT_DIR/merkle_onion_tree_tops.bin" \
-    "$OUT_DIR/merkle_onion_roots.bin" \
-    "$OUT_DIR/merkle_onion_sib_rows_index.bin" \
-    "$OUT_DIR/merkle_onion_sib_rows_data.bin"
-
-# There is no step 10: it was the NTT preprocessing (see the header).
+# There is no step 10 (the NTT preprocessing is the serving host's; see the
+# header): the step numbers are those of the build logs.
 
 index_bins=$(kv "$LOG_DIR/03-build-index-cuckoo.out" "bins_per_table")
 chunk_bins=$(kv "$LOG_DIR/04-build-chunk-cuckoo.out" "bins_per_table")
 [[ -n "$index_bins" ]] || fail "could not parse index bins from 03-build-index-cuckoo.out"
 [[ -n "$chunk_bins" ]] || fail "could not parse chunk bins from 04-build-chunk-cuckoo.out"
 
-if [[ "$BUILD_EVIDENCE_VERSION" == "2" || "$BUILD_EVIDENCE_VERSION" == "3" ]]; then
-    is_truthy "$STAGE_SERVER_DB" || fail "BUILD_EVIDENCE_VERSION=$BUILD_EVIDENCE_VERSION requires STAGE_SERVER_DB=1"
-    stage_server_db "$OUT_DIR" "$SERVER_DB_DIR"
-    stage_direct_oram_inputs "$OUT_DIR" "$SERVER_DB_DIR"
-    printf 'server_db_dir=%s\n' "$SERVER_DB_DIR" | tee -a "$SUMMARY"
-    printf 'server_db_manifest=%s\n' "$SERVER_DB_DIR/MANIFEST.toml" | tee -a "$SUMMARY"
-    printf 'server_db_manifest_sha256=%s\n' "$(hash_one "$SERVER_DB_DIR/MANIFEST.toml")" | tee -a "$SUMMARY"
-    printf 'direct_oram_inputs=%s\n' "$OUT_DIR/oram-direct-inputs" | tee -a "$SUMMARY"
-fi
-
-ROOT_PAYLOAD_COMMAND=build-root-bundle-payload
-EVIDENCE_COMMAND=write-build-evidence
-if [[ "$BUILD_EVIDENCE_VERSION" == "2" ]]; then
-    ROOT_PAYLOAD_COMMAND=build-root-bundle-payload-v2
-    EVIDENCE_COMMAND=write-build-evidence-v2
-elif [[ "$BUILD_EVIDENCE_VERSION" == "3" ]]; then
-    ROOT_PAYLOAD_COMMAND=build-root-bundle-payload-v3
-    EVIDENCE_COMMAND=write-build-evidence-v3
-fi
+stage_server_db "$OUT_DIR" "$SERVER_DB_DIR"
+stage_direct_oram_inputs "$OUT_DIR" "$SERVER_DB_DIR"
+printf 'server_db_dir=%s\n' "$SERVER_DB_DIR" | tee -a "$SUMMARY"
+printf 'server_db_manifest=%s\n' "$SERVER_DB_DIR/MANIFEST.toml" | tee -a "$SUMMARY"
+printf 'server_db_manifest_sha256=%s\n' "$(hash_one "$SERVER_DB_DIR/MANIFEST.toml")" | tee -a "$SUMMARY"
+printf 'direct_oram_inputs=%s\n' "$OUT_DIR/oram-direct-inputs" | tee -a "$SUMMARY"
 
 run_step 11-build-root-bundle-payload \
-    "$BIN" "$ROOT_PAYLOAD_COMMAND" \
+    "$BIN" build-root-bundle-payload-v3 \
     "$OUT_DIR" \
     "$NETWORK_MAGIC" \
     "$OUT_DIR/chain_anchor.bin" \
@@ -875,8 +710,8 @@ run_step 11-build-root-bundle-payload \
     "$OUT_DIR/root-bundle-payload.bin"
 
 # This hash is part of the root payload. Releasing the file earlier would
-# change the payload's named roots. Raw packed entries, index bins and sibling
-# rows stay: evidence scans the leaf contents, and server-db/ serves them.
+# change the payload's named roots. Raw packed entries and index bins stay:
+# evidence scans the leaf contents, and server-db/ serves them.
 prune_intermediates 11-build-root-bundle-payload onion_index.bin
 
 if [[ -n "${BUILDER_KEY:-}" ]]; then
@@ -921,19 +756,6 @@ if is_truthy "$WRITE_RECEIPT"; then
         "$OUT_DIR/build-receipt.txt"
 fi
 
-if [[ "$BUILD_EVIDENCE_VERSION" == "1" ]] && is_truthy "$STAGE_SERVER_DB"; then
-    stage_server_db "$OUT_DIR" "$SERVER_DB_DIR"
-    printf 'server_db_dir=%s\n' "$SERVER_DB_DIR" | tee -a "$SUMMARY"
-    printf 'server_db_manifest=%s\n' "$SERVER_DB_DIR/MANIFEST.toml" | tee -a "$SUMMARY"
-    printf 'server_db_manifest_sha256=%s\n' "$(hash_one "$SERVER_DB_DIR/MANIFEST.toml")" | tee -a "$SUMMARY"
-elif is_truthy "$ROOTS_ONLY"; then
-    write_roots_only_manifest "$OUT_DIR" "$SERVER_DB_DIR"
-    printf 'server_db_dir=%s\n' "$SERVER_DB_DIR" | tee -a "$SUMMARY"
-    printf 'server_db_manifest=%s\n' "$SERVER_DB_DIR/MANIFEST.toml" | tee -a "$SUMMARY"
-    printf 'server_db_manifest_kind=roots-only\n' | tee -a "$SUMMARY"
-    printf 'server_db_manifest_sha256=%s\n' "$(hash_one "$SERVER_DB_DIR/MANIFEST.toml")" | tee -a "$SUMMARY"
-fi
-
 DATABASE_MANIFEST="$OUT_DIR/database.manifest.sha256"
 ALL_ARTIFACTS_MANIFEST="$OUT_DIR/all-artifacts.manifest.sha256"
 server_db_exclude_rel=
@@ -956,7 +778,7 @@ diff_manifest_if_requested \
 
 if is_truthy "$WRITE_BUILD_EVIDENCE"; then
     run_step 15-write-build-evidence \
-        "$BIN" "$EVIDENCE_COMMAND" \
+        "$BIN" write-build-evidence-v3 \
         "$OUT_DIR" \
         "$SNAPSHOT" \
         "$CORE_VERSION" \
@@ -1001,9 +823,7 @@ fi
 {
     printf 'status=ok\n'
     printf 'out_dir=%s\n' "$OUT_DIR"
-    if [[ "$DB_SCHEMA" == "3" ]]; then
-        printf 'db_schema=3\n'
-    fi
+    printf 'db_schema=3\n'
     printf 'roots_only=%s\n' "$ROOTS_ONLY"
     printf 'muhash=%s\n' "$EXPECTED_MUHASH"
     printf 'anchor_height=%s\n' "$ANCHOR_HEIGHT"

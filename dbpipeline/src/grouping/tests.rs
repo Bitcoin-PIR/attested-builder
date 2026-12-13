@@ -1,8 +1,31 @@
 use super::*;
+use crate::schema::GROUP_SORT_RECORD_SIZE_V3;
 use std::collections::BTreeMap;
 
 type Entry = ([u8; 32], u32, u64, u32);
-type Group = ([u8; 20], usize, Vec<Entry>);
+type Key = [u8; SCRIPT_HASH_SIZE_V3];
+type Group = (Key, usize, Vec<Entry>);
+
+fn visit_with_limits(
+    input: &Path,
+    output: &Path,
+    options: &UtxoChunkBuildOptions,
+    limits: Limits,
+    emit: impl FnMut(Key, usize, Vec<ShortenedEntry>) -> Result<(), PipelineError>,
+) -> Result<u64, PipelineError> {
+    visit_keyed_with_limits::<SCRIPT_HASH_SIZE_V3, GROUP_SORT_RECORD_SIZE_V3>(
+        input, output, options, limits, emit,
+    )
+}
+
+fn visit(
+    input: &Path,
+    output: &Path,
+    options: &UtxoChunkBuildOptions,
+    emit: impl FnMut(Key, usize, Vec<ShortenedEntry>) -> Result<(), PipelineError>,
+) -> Result<u64, PipelineError> {
+    visit_keyed::<SCRIPT_HASH_SIZE_V3, GROUP_SORT_RECORD_SIZE_V3>(input, output, options, emit)
+}
 
 fn values(entries: &[ShortenedEntry]) -> Vec<Entry> {
     entries
@@ -23,8 +46,8 @@ fn grouping_preserves_legacy_order_and_whales() {
         for i in 0..count {
             let mut txid = [script; 32];
             txid[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            source.push(FlatEntry {
-                script_hash: [script; 20],
+            source.push(FlatEntry::<SCRIPT_HASH_SIZE_V3> {
+                script_hash: [script; SCRIPT_HASH_SIZE_V3],
                 txid,
                 vout: i as u32,
                 amount: 577 + i as u64,
@@ -34,7 +57,7 @@ fn grouping_preserves_legacy_order_and_whales() {
     }
     for amount in [0, 575, 576] {
         source.push(FlatEntry {
-            script_hash: [42; 20],
+            script_hash: [42; SCRIPT_HASH_SIZE_V3],
             txid: [42; 32],
             vout: 0,
             amount,
@@ -66,7 +89,7 @@ fn grouping_preserves_legacy_order_and_whales() {
                 // Reference is the original partition traversal and per-script
                 // input insertion order, independent of external run encoding.
                 for partition in 0..partitions {
-                    let mut map: BTreeMap<[u8; 20], Vec<ShortenedEntry>> = BTreeMap::new();
+                    let mut map: BTreeMap<Key, Vec<ShortenedEntry>> = BTreeMap::new();
                     for e in &source {
                         if e.script_hash[0] as usize % partitions != partition {
                             continue;
@@ -96,12 +119,13 @@ fn grouping_preserves_legacy_order_and_whales() {
                     }
                 }
                 for limits in [
+                    // Two, then ten, 89-byte sort records per run.
                     Limits {
-                        run_bytes: 154,
+                        run_bytes: 178,
                         fan_in: 2,
                     },
                     Limits {
-                        run_bytes: 770,
+                        run_bytes: 890,
                         fan_in: 3,
                     },
                     Limits::default(),

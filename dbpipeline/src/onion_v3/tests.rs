@@ -209,16 +209,9 @@ impl V3Options {
 /// Materialize the regtest fixture as DB V3 flat records, marked.
 fn regtest_v3_flat(dir: &Path) -> (PathBuf, V3Options) {
     let flat = dir.join("utxo_set.bin");
-    record_schema_marker(&flat, Schema::V3).unwrap();
-    let report = utxosnapshot::materialize_flat_utxo_set_keyed_with_progress(
-        REGTEST_FIXTURE,
-        &flat,
-        REGTEST_MUHASH,
-        utxosnapshot::ScriptKey::Sha256,
-        0,
-        |_| {},
-    )
-    .unwrap();
+    record_schema_marker(&flat).unwrap();
+    let report =
+        utxosnapshot::materialize_flat_utxo_set(REGTEST_FIXTURE, &flat, REGTEST_MUHASH).unwrap();
     let mut anchor = [0u8; CHAIN_ANCHOR_BYTES];
     anchor[..32].copy_from_slice(&report.header.base_hash);
     anchor[32..].copy_from_slice(&111u32.to_le_bytes());
@@ -235,21 +228,14 @@ fn regtest_v3_flat(dir: &Path) -> (PathBuf, V3Options) {
 /// The DB V3 Onion packing, CHUNK cuckoo and INDEX stages on a marked flat
 /// file: every path area is still zero.
 fn build_v3_onion_tables(flat: &Path, dir: &Path, options: &V3Options) {
-    build_onion_pack_with_schema(flat, dir, &options.onion_pack(), Schema::V3).unwrap();
-    build_onion_data_cuckoo_with_schema(
+    build_onion_pack(flat, dir, &options.onion_pack()).unwrap();
+    build_onion_data_cuckoo(
         dir.join(ONION_PACKED_ENTRIES_FILENAME),
         dir,
         &options.onion_data(),
-        Schema::V3,
     )
     .unwrap();
-    build_onion_index_cuckoo_with_schema(
-        dir.join(ONION_INDEX_FILENAME),
-        dir,
-        &options.onion_index(),
-        Schema::V3,
-    )
-    .unwrap();
+    build_onion_index_cuckoo(dir.join(ONION_INDEX_FILENAME), dir, &options.onion_index()).unwrap();
 }
 
 /// [`build_v3_onion_tables`], then the in-bin Merkle.
@@ -276,8 +262,7 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
     let dir = fresh_temp_dir("regtest");
     let (flat, options) = regtest_v3_flat(&dir);
 
-    let chunks = build_utxo_chunks_with_schema(&flat, &dir, &Default::default(), Schema::V3)
-        .expect("chunks");
+    let chunks = build_utxo_chunks(&flat, &dir, &Default::default()).expect("chunks");
     assert_eq!(
         chunks,
         UtxoChunkBuildReport {
@@ -293,30 +278,26 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             padding_bytes: 65,
         }
     );
-    let index = build_index_cuckoo_with_schema(
+    let index = build_index_cuckoo(
         dir.join(UTXO_CHUNKS_INDEX_FILENAME),
         dir.join(INDEX_CUCKOO_FILENAME),
         &options.index(),
-        Schema::V3,
     )
     .expect("index cuckoo");
     assert_eq!(index.bins_per_table, 1);
     assert_eq!(index.output_bytes, 3_976);
-    let chunk = build_chunk_cuckoo_with_schema(
+    let chunk = build_chunk_cuckoo(
         dir.join(UTXO_CHUNKS_FILENAME),
         dir.join(CHUNK_CUCKOO_FILENAME),
         &options.chunk(),
-        Schema::V3,
     )
     .expect("chunk cuckoo");
     assert_eq!(chunk.bins_per_table, 3);
     assert_eq!(chunk.output_bytes, 31_748);
-    let bucket = build_bucket_merkle_with_schema(
+    let bucket = build_bucket_merkle(
         dir.join(INDEX_CUCKOO_FILENAME),
         dir.join(CHUNK_CUCKOO_FILENAME),
         &dir,
-        &Default::default(),
-        Schema::V3,
     )
     .expect("bucket merkle");
     assert_eq!(
@@ -324,8 +305,7 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
         "a46932a4cbd749dcb8e97dd3d9f1bcea9eecbce4d253c8225d4a0b9b26f34dcd"
     );
 
-    let pack = build_onion_pack_with_schema(&flat, &dir, &options.onion_pack(), Schema::V3)
-        .expect("onion pack");
+    let pack = build_onion_pack(&flat, &dir, &options.onion_pack()).expect("onion pack");
     assert_eq!(
         pack,
         OnionPackReport {
@@ -342,11 +322,10 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             max_serialized_len: 3_801,
         }
     );
-    let data = build_onion_data_cuckoo_with_schema(
+    let data = build_onion_data_cuckoo(
         dir.join(ONION_PACKED_ENTRIES_FILENAME),
         &dir,
         &options.onion_data(),
-        Schema::V3,
     )
     .expect("onion data cuckoo");
     assert_eq!(
@@ -355,17 +334,12 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             packed_entries: 1,
             bins_per_table: 2,
             output_bytes: 712,
-            bin_hashes_file_bytes: 0,
             total_placements: 3,
         }
     );
-    let onion_index = build_onion_index_cuckoo_with_schema(
-        dir.join(ONION_INDEX_FILENAME),
-        &dir,
-        &options.onion_index(),
-        Schema::V3,
-    )
-    .expect("onion index cuckoo");
+    let onion_index =
+        build_onion_index_cuckoo(dir.join(ONION_INDEX_FILENAME), &dir, &options.onion_index())
+            .expect("onion index cuckoo");
     assert_eq!(
         onion_index,
         OnionIndexCuckooBuildReport {
@@ -375,7 +349,6 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             slots_per_bin: 494,
             raw_bins_file_bytes: 576_000,
             meta_file_bytes: 80,
-            bin_hashes_file_bytes: 0,
             total_placements: 27,
         }
     );
@@ -496,18 +469,13 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
     ] {
         assert_eq!(file_sha256(&dir.join(file)), expected, "{file}");
     }
-    // DB V3 has no bin-hash and no sibling-row files.
-    for absent in [
-        ONION_INDEX_BIN_HASHES_FILENAME,
-        ONION_DATA_BIN_HASHES_FILENAME,
-        ONION_MERKLE_SIB_ROWS_INDEX_FILENAME,
-        ONION_MERKLE_SIB_ROWS_DATA_FILENAME,
-    ] {
+    // No bin-hash, sibling-row or NTT-form files.
+    for (_, absent) in FOREIGN_ONION_FILES {
         assert!(!dir.join(absent).exists(), "{absent}");
     }
 
-    // Header magics: the DB V2 layouts under the V3 snapshot marker.
-    for (file, legacy) in [
+    // Header magics: the base magics under the DB V3 snapshot XOR.
+    for (file, base_magic) in [
         (INDEX_CUCKOO_FILENAME, INDEX_CUCKOO_MAGIC),
         (CHUNK_CUCKOO_FILENAME, CHUNK_CUCKOO_MAGIC),
         (ONION_CHUNK_CUCKOO_FILENAME, ONION_DATA_CUCKOO_MAGIC),
@@ -516,7 +484,7 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
         let bytes = std::fs::read(dir.join(file)).unwrap();
         assert_eq!(
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            legacy ^ ANCHOR_MAGIC_V3_SNAPSHOT_XOR,
+            base_magic ^ ANCHOR_MAGIC_V3_SNAPSHOT_XOR,
             "{file}"
         );
     }
@@ -524,7 +492,7 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
     let layout = inspect_full_build_onion_layout_v3(&dir).expect("scanner");
     assert_eq!(
         layout,
-        ExistingOnionLayoutV2 {
+        OnionLayout {
             total_packed_entries: 1,
             entry_size: 7_680,
             index_bins_per_table: 1,
@@ -536,14 +504,12 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             onion_super_root: merkle.super_root,
         }
     );
-    // The DB V2 scanner does not accept a DB V3 directory.
-    assert!(inspect_full_build_onion_layout_v2(&dir).is_err());
 
     // The DPF tables say the same: schema, bins, seeds and anchor.
     let index_table = dir.join(INDEX_CUCKOO_FILENAME);
     let chunk_table = dir.join(CHUNK_CUCKOO_FILENAME);
     assert_eq!(
-        inspect_dpf_tables(&index_table, &chunk_table, Schema::V3).unwrap(),
+        inspect_dpf_tables(&index_table, &chunk_table).unwrap(),
         DpfTablesLayout {
             index_bins_per_table: 1,
             chunk_bins_per_table: 3,
@@ -553,21 +519,27 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             anchor_bytes: options.anchor.to_vec(),
         }
     );
+    // A table whose magic is no DB V3 magic is refused.
+    let original = std::fs::read(&index_table).unwrap();
+    let mut foreign = original.clone();
+    foreign[..8].copy_from_slice(&INDEX_CUCKOO_MAGIC.to_le_bytes());
+    std::fs::write(&index_table, &foreign).unwrap();
     assert!(matches!(
-        inspect_dpf_tables(&index_table, &chunk_table, Schema::V2),
+        inspect_dpf_tables(&index_table, &chunk_table),
         Err(PipelineError::SchemaMismatch { .. })
     ));
+    std::fs::write(&index_table, &original).unwrap();
     let original = std::fs::read(&chunk_table).unwrap();
     let mut other_anchor = original.clone();
     other_anchor[CHUNK_CUCKOO_HEADER_SIZE] ^= 1;
     std::fs::write(&chunk_table, &other_anchor).unwrap();
     assert!(matches!(
-        inspect_dpf_tables(&index_table, &chunk_table, Schema::V3),
+        inspect_dpf_tables(&index_table, &chunk_table),
         Err(PipelineError::InvalidCuckooHeader { .. })
     ));
     std::fs::write(&chunk_table, &original[..original.len() - 1]).unwrap();
     assert!(matches!(
-        inspect_dpf_tables(&index_table, &chunk_table, Schema::V3),
+        inspect_dpf_tables(&index_table, &chunk_table),
         Err(PipelineError::InvalidCuckooBody { .. })
     ));
     std::fs::write(&chunk_table, original).unwrap();
@@ -602,7 +574,7 @@ fn synthetic_v3_flat(path: &Path, scripts: u32) {
         bytes.extend_from_slice(&(1_000 + i as u64).to_le_bytes());
         bytes.extend_from_slice(&(i % 1_000).to_le_bytes());
     }
-    record_schema_marker(path, Schema::V3).unwrap();
+    record_schema_marker(path).unwrap();
     std::fs::write(path, bytes).unwrap();
 }
 
@@ -785,20 +757,17 @@ fn scanner_rejects_any_change_to_a_db_v3_directory() {
     }
     inspect_full_build_onion_layout_v3(&dir).expect("restored directory");
 
-    // A DB V2 header is the other schema, not a damaged DB V3 one.
-    for (name, legacy) in [
+    // A header whose magic is no DB V3 magic is refused.
+    for (name, base_magic) in [
         (ONION_INDEX_META_FILENAME, ONION_INDEX_META_MAGIC),
         (ONION_CHUNK_CUCKOO_FILENAME, ONION_DATA_CUCKOO_MAGIC),
     ] {
         let path = dir.join(name);
         let original = std::fs::read(&path).unwrap();
-        let mut v2 = original.clone();
-        v2[0..8].copy_from_slice(&(legacy ^ ANCHOR_MAGIC_SNAPSHOT_XOR).to_le_bytes());
-        std::fs::write(&path, v2).unwrap();
-        assert!(matches!(
-            inspect_full_build_onion_layout_v3(&dir),
-            Err(PipelineError::SchemaMismatch { .. })
-        ));
+        let mut foreign = original.clone();
+        foreign[0..8].copy_from_slice(&base_magic.to_le_bytes());
+        std::fs::write(&path, foreign).unwrap();
+        rejected("unknown Onion header magic");
         std::fs::write(&path, original).unwrap();
     }
 
@@ -852,14 +821,7 @@ fn scanner_rejects_any_change_to_a_db_v3_directory() {
     std::fs::write(&cuckoo_path, original).unwrap();
 
     // Files of the other layouts do not belong in a DB V3 directory.
-    for (name, what) in [
-        (ONION_SHARED_NTT_FILENAME, "NTT-form"),
-        (ONION_INDEX_ALL_FILENAME, "NTT-form"),
-        (ONION_INDEX_BIN_HASHES_FILENAME, "DB V2"),
-        (ONION_DATA_BIN_HASHES_FILENAME, "DB V2"),
-        (ONION_MERKLE_SIB_ROWS_INDEX_FILENAME, "DB V2"),
-        (ONION_MERKLE_SIB_ROWS_DATA_FILENAME, "DB V2"),
-    ] {
+    for (what, name) in FOREIGN_ONION_FILES {
         std::fs::write(dir.join(name), b"x").unwrap();
         rejected(what);
         std::fs::remove_file(dir.join(name)).unwrap();
@@ -912,18 +874,17 @@ fn scanner_rejects_any_change_to_a_db_v3_directory() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A stage of one schema refuses inputs built for the other, in both
-/// directions, and leaves nothing behind.
+/// A stage refuses an input that a DB V3 stage did not write (no marker, or
+/// a header magic of no DB V3 table), and a cuckoo stage without an anchor,
+/// and leaves nothing behind.
 #[test]
-fn stages_refuse_inputs_of_the_other_schema() {
-    let dir = fresh_temp_dir("mixing");
-    let v2 = dir.join("v2");
+fn stages_refuse_unmarked_or_foreign_inputs() {
+    let dir = fresh_temp_dir("foreign");
     let v3 = dir.join("v3");
-    std::fs::create_dir_all(&v2).unwrap();
+    let bare = dir.join("bare");
     std::fs::create_dir_all(&v3).unwrap();
+    std::fs::create_dir_all(&bare).unwrap();
     let (flat_v3, options) = regtest_v3_flat(&v3);
-    let flat_v2 = v2.join("utxo_set.bin");
-    utxosnapshot::materialize_flat_utxo_set(REGTEST_FIXTURE, &flat_v2, REGTEST_MUHASH).unwrap();
     let out = dir.join("out");
     let mismatch = |result: Result<(), PipelineError>, what: &str| {
         let err = result.expect_err(what);
@@ -936,130 +897,103 @@ fn stages_refuse_inputs_of_the_other_schema() {
             "{what}: output left behind"
         );
     };
+    // `bare` holds copies of DB V3 files without their markers.
+    let unmarked = |name: &str| {
+        let path = bare.join(name);
+        std::fs::copy(v3.join(name), &path).unwrap();
+        path
+    };
     let chunk_options = UtxoChunkBuildOptions::default();
 
     // Flat records.
+    let flat_bare = unmarked("utxo_set.bin");
     mismatch(
-        build_utxo_chunks(&flat_v3, &out, &chunk_options).map(drop),
-        "V2 chunks of V3 flat records",
+        build_utxo_chunks(&flat_bare, &out, &chunk_options).map(drop),
+        "chunks of unmarked flat records",
     );
     mismatch(
-        build_utxo_chunks_with_schema(&flat_v2, &out, &chunk_options, Schema::V3).map(drop),
-        "V3 chunks of V2 flat records",
-    );
-    mismatch(
-        build_onion_pack(&flat_v3, &out, &Default::default()).map(drop),
-        "V2 Onion pack of V3 flat records",
-    );
-    mismatch(
-        build_onion_pack_with_schema(&flat_v2, &out, &Default::default(), Schema::V3).map(drop),
-        "V3 Onion pack of V2 flat records",
+        build_onion_pack(&flat_bare, &out, &options.onion_pack()).map(drop),
+        "Onion pack of unmarked flat records",
     );
 
     // INDEX records and chunks.
-    build_utxo_chunks(&flat_v2, &v2, &chunk_options).unwrap();
-    build_utxo_chunks_with_schema(&flat_v3, &v3, &chunk_options, Schema::V3).unwrap();
+    build_utxo_chunks(&flat_v3, &v3, &chunk_options).unwrap();
+    unmarked(UTXO_CHUNKS_INDEX_FILENAME);
+    unmarked(UTXO_CHUNKS_FILENAME);
     let table = out.join("table.bin");
     mismatch(
         build_index_cuckoo(
-            v3.join(UTXO_CHUNKS_INDEX_FILENAME),
-            &table,
-            &Default::default(),
-        )
-        .map(drop),
-        "V2 INDEX cuckoo of V3 records",
-    );
-    mismatch(
-        build_index_cuckoo_with_schema(
-            v2.join(UTXO_CHUNKS_INDEX_FILENAME),
+            bare.join(UTXO_CHUNKS_INDEX_FILENAME),
             &table,
             &options.index(),
-            Schema::V3,
         )
         .map(drop),
-        "V3 INDEX cuckoo of V2 records",
+        "INDEX cuckoo of unmarked records",
     );
     mismatch(
-        build_chunk_cuckoo(v3.join(UTXO_CHUNKS_FILENAME), &table, &Default::default()).map(drop),
-        "V2 CHUNK cuckoo of V3 chunks",
-    );
-    mismatch(
-        build_chunk_cuckoo_with_schema(
-            v2.join(UTXO_CHUNKS_FILENAME),
-            &table,
-            &options.chunk(),
-            Schema::V3,
-        )
-        .map(drop),
-        "V3 CHUNK cuckoo of V2 chunks",
+        build_chunk_cuckoo(bare.join(UTXO_CHUNKS_FILENAME), &table, &options.chunk()).map(drop),
+        "CHUNK cuckoo of chunks beside unmarked records",
     );
 
-    // A DB V3 table needs its anchor: the legacy seeds are DB V2 only.
+    // A table needs its anchor: its seeds and header magic derive from it.
     assert!(matches!(
-        build_index_cuckoo_with_schema(
+        build_index_cuckoo(
             v3.join(UTXO_CHUNKS_INDEX_FILENAME),
             &table,
-            &Default::default(),
-            Schema::V3,
+            &IndexCuckooOptions {
+                snapshot_anchor: None,
+                ..options.index()
+            },
         ),
         Err(PipelineError::SchemaRequiresAnchor)
     ));
     assert!(matches!(
-        build_chunk_cuckoo_with_schema(
+        build_chunk_cuckoo(
             v3.join(UTXO_CHUNKS_FILENAME),
             &table,
-            &Default::default(),
-            Schema::V3,
+            &ChunkCuckooOptions {
+                snapshot_anchor: None,
+                ..options.chunk()
+            },
         ),
         Err(PipelineError::SchemaRequiresAnchor)
     ));
     assert!(!table.exists());
     assert!(!out.exists() || std::fs::read_dir(&out).unwrap().count() == 0);
 
-    // Cuckoo tables: the header magic tells them apart.
-    let v2_anchored = IndexCuckooOptions {
-        snapshot_anchor: Some(options.anchor),
-        ..Default::default()
-    };
+    // Cuckoo tables: a header magic of no DB V3 table is refused, on either
+    // table.
     build_index_cuckoo(
-        v2.join(UTXO_CHUNKS_INDEX_FILENAME),
-        v2.join(INDEX_CUCKOO_FILENAME),
-        &v2_anchored,
-    )
-    .unwrap();
-    build_chunk_cuckoo(
-        v2.join(UTXO_CHUNKS_FILENAME),
-        v2.join(CHUNK_CUCKOO_FILENAME),
-        &Default::default(),
-    )
-    .unwrap();
-    build_index_cuckoo_with_schema(
         v3.join(UTXO_CHUNKS_INDEX_FILENAME),
         v3.join(INDEX_CUCKOO_FILENAME),
         &options.index(),
-        Schema::V3,
     )
     .unwrap();
-    build_chunk_cuckoo_with_schema(
+    build_chunk_cuckoo(
         v3.join(UTXO_CHUNKS_FILENAME),
         v3.join(CHUNK_CUCKOO_FILENAME),
         &options.chunk(),
-        Schema::V3,
     )
     .unwrap();
-    for (index_dir, chunk_dir, schema, what) in [
-        (&v3, &v3, Schema::V2, "V2 bucket Merkle of V3 tables"),
-        (&v2, &v2, Schema::V3, "V3 bucket Merkle of V2 tables"),
-        (&v3, &v2, Schema::V3, "V3 bucket Merkle of a V2 CHUNK table"),
-        (&v2, &v3, Schema::V2, "V2 bucket Merkle of a V3 CHUNK table"),
+    for (name, base_magic) in [
+        (INDEX_CUCKOO_FILENAME, INDEX_CUCKOO_MAGIC),
+        (CHUNK_CUCKOO_FILENAME, CHUNK_CUCKOO_MAGIC),
+    ] {
+        let mut bytes = std::fs::read(v3.join(name)).unwrap();
+        bytes[..8].copy_from_slice(&base_magic.to_le_bytes());
+        std::fs::write(bare.join(name), bytes).unwrap();
+    }
+    for (index_dir, chunk_dir, what) in [
+        (&bare, &bare, "bucket Merkle of foreign tables"),
+        (&v3, &bare, "bucket Merkle of a foreign CHUNK table"),
+        (&bare, &v3, "bucket Merkle of a foreign INDEX table"),
     ] {
         mismatch(
-            build_bucket_merkle_with_schema(
+            build_bucket_merkle_with_options(
                 index_dir.join(INDEX_CUCKOO_FILENAME),
                 chunk_dir.join(CHUNK_CUCKOO_FILENAME),
                 &out,
                 &Default::default(),
-                schema,
             )
             .map(drop),
             what,
@@ -1068,55 +1002,44 @@ fn stages_refuse_inputs_of_the_other_schema() {
 
     // Onion: packed entries go by the marker of the INDEX records beside
     // them, the INDEX records by their own.
-    build_onion_pack(&flat_v2, &v2, &Default::default()).unwrap();
-    build_onion_pack_with_schema(&flat_v3, &v3, &options.onion_pack(), Schema::V3).unwrap();
+    build_onion_pack(&flat_v3, &v3, &options.onion_pack()).unwrap();
+    unmarked(ONION_PACKED_ENTRIES_FILENAME);
+    unmarked(ONION_INDEX_FILENAME);
     mismatch(
+        build_onion_data_cuckoo(
+            bare.join(ONION_PACKED_ENTRIES_FILENAME),
+            &out,
+            &options.onion_data(),
+        )
+        .map(drop),
+        "Onion data cuckoo of entries beside unmarked records",
+    );
+    mismatch(
+        build_onion_index_cuckoo(
+            bare.join(ONION_INDEX_FILENAME),
+            &out,
+            &options.onion_index(),
+        )
+        .map(drop),
+        "Onion INDEX cuckoo of unmarked records",
+    );
+    for result in [
         build_onion_data_cuckoo(
             v3.join(ONION_PACKED_ENTRIES_FILENAME),
             &out,
-            &Default::default(),
+            &OnionDataCuckooOptions {
+                snapshot_anchor: None,
+                ..options.onion_data()
+            },
         )
         .map(drop),
-        "V2 Onion data cuckoo of V3 entries",
-    );
-    mismatch(
-        build_onion_data_cuckoo_with_schema(
-            v2.join(ONION_PACKED_ENTRIES_FILENAME),
-            &out,
-            &options.onion_data(),
-            Schema::V3,
-        )
-        .map(drop),
-        "V3 Onion data cuckoo of V2 entries",
-    );
-    mismatch(
-        build_onion_index_cuckoo(v3.join(ONION_INDEX_FILENAME), &out, &Default::default())
-            .map(drop),
-        "V2 Onion INDEX cuckoo of V3 records",
-    );
-    mismatch(
-        build_onion_index_cuckoo_with_schema(
-            v2.join(ONION_INDEX_FILENAME),
-            &out,
-            &options.onion_index(),
-            Schema::V3,
-        )
-        .map(drop),
-        "V3 Onion INDEX cuckoo of V2 records",
-    );
-    for result in [
-        build_onion_data_cuckoo_with_schema(
-            v3.join(ONION_PACKED_ENTRIES_FILENAME),
-            &out,
-            &OnionDataCuckooOptions::default(),
-            Schema::V3,
-        )
-        .map(drop),
-        build_onion_index_cuckoo_with_schema(
+        build_onion_index_cuckoo(
             v3.join(ONION_INDEX_FILENAME),
             &out,
-            &OnionIndexCuckooOptions::default(),
-            Schema::V3,
+            &OnionIndexCuckooOptions {
+                snapshot_anchor: None,
+                ..options.onion_index()
+            },
         )
         .map(drop),
     ] {
@@ -1124,41 +1047,41 @@ fn stages_refuse_inputs_of_the_other_schema() {
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
     }
 
-    // In-bin Merkle over a DB V2 Onion directory: refused by its headers,
-    // with both tables untouched.
-    let v2_onion_data = OnionDataCuckooOptions {
-        snapshot_anchor: Some(options.anchor),
-        ..Default::default()
-    };
-    let v2_onion_index = OnionIndexCuckooOptions {
-        snapshot_anchor: Some(options.anchor),
-        ..Default::default()
-    };
-    build_onion_data_cuckoo(v2.join(ONION_PACKED_ENTRIES_FILENAME), &v2, &v2_onion_data).unwrap();
-    build_onion_index_cuckoo(v2.join(ONION_INDEX_FILENAME), &v2, &v2_onion_index).unwrap();
+    // In-bin Merkle over Onion tables whose headers are no DB V3 headers:
+    // refused, with both tables untouched.
+    let foreign = dir.join("foreign-onion");
+    std::fs::create_dir_all(&foreign).unwrap();
+    build_v3_onion_tables(&flat_v3, &foreign, &options);
+    for (name, base_magic) in [
+        (ONION_INDEX_META_FILENAME, ONION_INDEX_META_MAGIC),
+        (ONION_CHUNK_CUCKOO_FILENAME, ONION_DATA_CUCKOO_MAGIC),
+    ] {
+        let path = foreign.join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..8].copy_from_slice(&base_magic.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+    }
     let before = (
-        file_sha256(&v2.join(ONION_INDEX_BINS_FILENAME)),
-        file_sha256(&v2.join(ONION_PACKED_ENTRIES_FILENAME)),
+        file_sha256(&foreign.join(ONION_INDEX_BINS_FILENAME)),
+        file_sha256(&foreign.join(ONION_PACKED_ENTRIES_FILENAME)),
     );
-    mismatch(
-        build_onion_merkle_v3(
-            v2.join(ONION_INDEX_BINS_FILENAME),
-            v2.join(ONION_PACKED_ENTRIES_FILENAME),
-            &out,
-            DEFAULT_ONION_ENTRY_SIZE,
-        )
-        .map(drop),
-        "in-bin Merkle of a V2 Onion directory",
-    );
+    assert!(build_onion_merkle_v3(
+        foreign.join(ONION_INDEX_BINS_FILENAME),
+        foreign.join(ONION_PACKED_ENTRIES_FILENAME),
+        &out,
+        DEFAULT_ONION_ENTRY_SIZE,
+    )
+    .is_err());
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
     assert_eq!(
         before,
         (
-            file_sha256(&v2.join(ONION_INDEX_BINS_FILENAME)),
-            file_sha256(&v2.join(ONION_PACKED_ENTRIES_FILENAME)),
+            file_sha256(&foreign.join(ONION_INDEX_BINS_FILENAME)),
+            file_sha256(&foreign.join(ONION_PACKED_ENTRIES_FILENAME)),
         )
     );
-    // DB V3 headers over tables with data where the path belongs (what DB V2
-    // tables hold there) are refused before anything is written.
+    // DB V3 headers over tables with data where the path belongs are
+    // refused before anything is written.
     for name in [ONION_PACKED_ENTRIES_FILENAME, ONION_INDEX_BINS_FILENAME] {
         let forged = dir.join(format!("forged-{name}"));
         std::fs::create_dir_all(&forged).unwrap();
@@ -1214,14 +1137,14 @@ fn db_v3_index_builders_refuse_a_shared_tag() {
             *record.last_mut().unwrap() = 1;
             records.extend_from_slice(&record);
         }
-        record_schema_marker(path, Schema::V3).unwrap();
+        record_schema_marker(path).unwrap();
         std::fs::write(path, records).unwrap();
     }
-    let shared_group = Schema::V3.derive_groups_3(&key(1), INDEX_K);
-    let tag = u64::from_le_bytes(Schema::V3.tag(29, &key(1)));
+    let shared_group = derive_groups_3_v3(&key(1), INDEX_K);
+    let tag = u64::from_le_bytes(compute_tag_v3(29, &key(1)));
 
     let output = dir.join(INDEX_CUCKOO_FILENAME);
-    let err = build_index_cuckoo_with_schema(
+    let err = build_index_cuckoo(
         &index_path,
         &output,
         &IndexCuckooOptions {
@@ -1230,7 +1153,6 @@ fn db_v3_index_builders_refuse_a_shared_tag() {
             snapshot_anchor: Some(anchor),
             delta_anchor: None,
         },
-        Schema::V3,
     )
     .unwrap_err();
     assert!(
@@ -1244,7 +1166,7 @@ fn db_v3_index_builders_refuse_a_shared_tag() {
     assert!(!output.exists());
 
     let out = dir.join("onion");
-    let err = build_onion_index_cuckoo_with_schema(
+    let err = build_onion_index_cuckoo(
         &onion_index_path,
         &out,
         &OnionIndexCuckooOptions {
@@ -1254,7 +1176,6 @@ fn db_v3_index_builders_refuse_a_shared_tag() {
             delta_anchor: None,
             entry_size: DEFAULT_ONION_ENTRY_SIZE,
         },
-        Schema::V3,
     )
     .unwrap_err();
     assert!(
@@ -1290,14 +1211,14 @@ fn spooled_db_v3_index_table_matches_a_direct_construction() {
             records.push((i % 101) as u8);
         }
         let input = dir.join(UTXO_CHUNKS_INDEX_FILENAME);
-        record_schema_marker(&input, Schema::V3).unwrap();
+        record_schema_marker(&input).unwrap();
         std::fs::write(&input, &records).unwrap();
         let output = dir.join(INDEX_CUCKOO_FILENAME);
-        let report = build_index_cuckoo_with_schema(&input, &output, &options, Schema::V3).unwrap();
+        let report = build_index_cuckoo(&input, &output, &options).unwrap();
 
         let mut groups: Vec<Vec<usize>> = vec![Vec::new(); INDEX_K];
         for i in 0..count as usize {
-            for group in Schema::V3.derive_groups_3(&records[i * 37..i * 37 + 32], INDEX_K) {
+            for group in derive_groups_3_v3(&records[i * 37..i * 37 + 32], INDEX_K) {
                 groups[group].push(i);
             }
         }
@@ -1308,14 +1229,8 @@ fn spooled_db_v3_index_table_matches_a_direct_construction() {
         let tables = 'retry: loop {
             let mut tables = Vec::new();
             for (group, entries) in groups.iter().enumerate() {
-                match build_index_cuckoo_table_for(
-                    Schema::V3,
-                    &records,
-                    entries,
-                    group,
-                    bins,
-                    options.master_seed,
-                ) {
+                match build_index_cuckoo_table(&records, entries, group, bins, options.master_seed)
+                {
                     Ok(table) => tables.push(table),
                     Err(_) => {
                         bins += 1;
@@ -1340,7 +1255,7 @@ fn spooled_db_v3_index_table_matches_a_direct_construction() {
                     expected.extend_from_slice(&[0u8; INDEX_SLOT_SIZE]);
                 } else {
                     let record = &records[groups[group][local as usize] * 37..][..37];
-                    expected.extend_from_slice(&Schema::V3.tag(options.tag_seed, &record[..32]));
+                    expected.extend_from_slice(&compute_tag_v3(options.tag_seed, &record[..32]));
                     expected.extend_from_slice(&record[32..]);
                 }
             }
@@ -1355,15 +1270,10 @@ fn spooled_db_v3_index_table_matches_a_direct_construction() {
     }
     // A truncated record file is reported with the DB V3 record size.
     let input = dir.join(UTXO_CHUNKS_INDEX_FILENAME);
-    record_schema_marker(&input, Schema::V3).unwrap();
+    record_schema_marker(&input).unwrap();
     std::fs::write(&input, [0u8; 25]).unwrap();
     assert!(matches!(
-        build_index_cuckoo_with_schema(
-            &input,
-            dir.join(INDEX_CUCKOO_FILENAME),
-            &options,
-            Schema::V3
-        ),
+        build_index_cuckoo(&input, dir.join(INDEX_CUCKOO_FILENAME), &options),
         Err(PipelineError::InvalidRecordFileSize {
             bytes: 25,
             record_size: 37,

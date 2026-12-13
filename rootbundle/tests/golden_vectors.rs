@@ -1,8 +1,12 @@
 use ed25519_dalek::SigningKey;
 use rootbundle::{
-    sign_root_bundle, BuildKind, BuildParamsV2, BuildParamsV3, ChainAnchor, NamedRoot,
-    RootBundlePayload, SignedRootBundle,
+    sign_root_bundle, BuildKind, BuildParamsV3, ChainAnchor, NamedRoot, RootBundlePayload,
+    SignedRootBundle,
 };
+
+/// The `params_hash` field of the payload vector: an opaque 32-byte value to
+/// the payload encoding.
+const VECTOR_PARAMS_HASH: &str = "375e7a9fed689aea244526915a84a503d074158ec1f28fee50c537e4408e4f6c";
 
 fn payload() -> RootBundlePayload {
     RootBundlePayload {
@@ -19,10 +23,7 @@ fn payload() -> RootBundlePayload {
         utxo_muhash: [0xcd; 32],
         dust_threshold_sats: 576,
         max_utxos_per_spk: 100,
-        params_hash: BuildParamsV2::current_snapshot(
-            565_684, 1_064_454, 3_328, 815_432, 612_345, 1_345_678,
-        )
-        .params_hash(),
+        params_hash: hex::decode(VECTOR_PARAMS_HASH).unwrap().try_into().unwrap(),
         issued_at: 1_780_000_000,
         roots: vec![
             NamedRoot {
@@ -56,7 +57,10 @@ fn v1_payload_and_signed_bundle_are_byte_stable() {
 
     let expected_payload = include_str!("../testdata/v1_payload.hex").trim();
     let expected_bundle = include_str!("../testdata/v1_bundle.hex").trim();
-    assert_eq!(hex::encode(bundle.payload.encode().unwrap()), expected_payload);
+    assert_eq!(
+        hex::encode(bundle.payload.encode().unwrap()),
+        expected_payload
+    );
     assert_eq!(hex::encode(bundle.encode().unwrap()), expected_bundle);
 
     let decoded = SignedRootBundle::decode(&hex::decode(expected_bundle).unwrap()).unwrap();
@@ -108,23 +112,28 @@ fn v3_build_params_are_byte_stable_and_bind_the_onion_bins() {
     }
 }
 
-/// The Onion trailer of the V3 preimage keeps the V2 slot order for CHUNK
-/// groups, bucket Merkle arity (8) and Merkle hash size. Where V2 has a zero
-/// pad, V3 has the Merkle sibling levels stored in each Onion bin (8), and it
-/// appends the Onion Merkle arity (2): 102 bytes.
+/// The Onion trailer of the V3 preimage: Onion INDEX record size (39), slot
+/// size (15), slots per bin, CHUNK groups (80), bucket Merkle arity (8),
+/// Merkle hash size (32), the Merkle sibling levels stored in each Onion bin
+/// (8) and the Onion Merkle arity (2), then the three Onion dimensions:
+/// 102 bytes.
 #[test]
-fn v3_build_params_keep_the_v2_onion_trailer_slots() {
-    let v2 = BuildParamsV2::current_snapshot(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572)
-        .encode();
+fn v3_build_params_onion_trailer_layout() {
     let v3 = BuildParamsV3::current(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572).encode();
-    // V3 has two more u16 header fields, so its trailer starts 4 bytes later.
     assert_eq!(v3.len(), 102);
-    assert_eq!(v3[80..86], v2[76..82]);
-    assert_eq!(v3[82..84], 8u16.to_le_bytes());
-    assert_eq!(v2[82..84], 0u16.to_le_bytes());
-    assert_eq!(v3[86..88], 8u16.to_le_bytes());
-    assert_eq!(v3[88..90], 2u16.to_le_bytes());
-    // 3,328-byte bins: (3,328 - 256) / 15 slots of 15 bytes, as wide as V2's.
-    assert_eq!(v3[78..80], 204u16.to_le_bytes());
-    assert_eq!(v3[76..78], v2[72..74]);
+    let u16_at = |at: usize| u16::from_le_bytes(v3[at..at + 2].try_into().unwrap());
+    assert_eq!(u16_at(74), 39);
+    assert_eq!(u16_at(76), 15);
+    // 3,328-byte bins: (3,328 - 256) / 15 slots of 15 bytes.
+    assert_eq!(u16_at(78), 204);
+    assert_eq!(u16_at(80), 80);
+    assert_eq!(u16_at(82), 8);
+    assert_eq!(u16_at(84), 32);
+    assert_eq!(u16_at(86), 8);
+    assert_eq!(u16_at(88), 2);
+    let u32_at = |at: usize| u32::from_le_bytes(v3[at..at + 4].try_into().unwrap());
+    assert_eq!(u32_at(70), 3_328);
+    assert_eq!(u32_at(90), 964_962);
+    assert_eq!(u32_at(94), 10_452);
+    assert_eq!(u32_at(98), 38_572);
 }
