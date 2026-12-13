@@ -21,6 +21,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p rootbundle --all-targets
 
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
   workspace:
     name: workspace tests
     runs-on: ubuntu-24.04

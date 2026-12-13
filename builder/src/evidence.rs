@@ -224,6 +224,7 @@ impl BuildEvidence {
 }
 
 /// Emit evidence v3 for a DB V3 snapshot built in this invocation.
+#[allow(clippy::too_many_arguments)]
 pub fn write_build_evidence_v3(
     out_dir: &str,
     snapshot: &str,
@@ -248,6 +249,7 @@ pub fn write_build_evidence_v3(
 }
 
 /// Emit evidence v3 for a DB V3 delta built in this invocation.
+#[allow(clippy::too_many_arguments)]
 pub fn write_delta_build_evidence_v3(
     out_dir: &str,
     to_snapshot: &str,
@@ -1165,7 +1167,7 @@ fn parse_hex_array<const N: usize>(s: &str, label: &str) -> Result<[u8; N], Stri
 
 fn normalize_hex(s: &str, label: &str) -> Result<String, String> {
     let s = s.trim_start_matches("0x");
-    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{label} must be even-length hex"));
     }
     Ok(s.to_ascii_lowercase())
