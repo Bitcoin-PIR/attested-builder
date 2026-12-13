@@ -94,51 +94,32 @@ fn write_groups(
     }
 }
 
+/// INDEX records: script key(32), start chunk(4), count(1).
+const REC: usize = INDEX_RECORD_SIZE_V3;
+
 pub(super) fn build_index(
     input: &Path,
     output: &Path,
     options: &IndexCuckooOptions,
 ) -> Result<IndexCuckooBuildReport, PipelineError> {
-    build_index_keyed::<INDEX_RECORD_SIZE>(input, output, options, Schema::V2)
-}
-
-pub(super) fn build_index_v3(
-    input: &Path,
-    output: &Path,
-    options: &IndexCuckooOptions,
-) -> Result<IndexCuckooBuildReport, PipelineError> {
-    build_index_keyed::<INDEX_RECORD_SIZE_V3>(input, output, options, Schema::V3)
-}
-
-/// `REC` is the INDEX record of `schema`: script key, start chunk(4), count(1).
-fn build_index_keyed<const REC: usize>(
-    input: &Path,
-    output: &Path,
-    options: &IndexCuckooOptions,
-    schema: Schema,
-) -> Result<IndexCuckooBuildReport, PipelineError> {
-    assert_eq!(REC, schema.index_record_size());
-    let script_hash_size = schema.script_hash_size();
+    let script_hash_size = SCRIPT_HASH_SIZE_V3;
     let bytes = std::fs::metadata(input)?.len();
     if bytes % REC as u64 != 0 {
-        return Err(match schema {
-            Schema::V2 => PipelineError::InvalidIndexSize { bytes },
-            Schema::V3 => PipelineError::InvalidRecordFileSize {
-                what: "INDEX record",
-                bytes,
-                record_size: REC,
-            },
+        return Err(PipelineError::InvalidRecordFileSize {
+            what: "INDEX record",
+            bytes,
+            record_size: REC,
         });
     }
     // Fail before spooling if the header magic cannot be formed.
-    schema.magic(
+    schema::magic(
         INDEX_CUCKOO_MAGIC,
         header_anchor(options.snapshot_anchor, options.delta_anchor).as_ref(),
     )?;
     let entries = bytes / REC as u64;
     let groups = spool::<REC, REC>(input, output, INDEX_K, entries, |_, record| {
         (
-            schema.derive_groups_3(&record[..script_hash_size], INDEX_K),
+            derive_groups_3_v3(&record[..script_hash_size], INDEX_K),
             record,
         )
     })?;
@@ -147,32 +128,32 @@ fn build_index_keyed<const REC: usize>(
     let max_count = groups.counts.iter().copied().max().unwrap_or(0);
     let mut data = vec![0; max_count * REC];
     let local_entries: Vec<usize> = (0..max_count).collect();
-    // DB V3: the group's tags by local index, and a copy the check sorts.
+    // The group's tags by local index, and a copy the check sorts.
     let mut tags: Vec<u64> = Vec::new();
     let mut sorted_tags: Vec<u64> = Vec::new();
     let bins = write_groups(
         output,
         &groups.counts,
         INDEX_SLOTS_PER_BIN,
-        |writer, bins| write_index_cuckoo_header_for(schema, writer, bins as u32, options),
+        |writer, bins| write_index_cuckoo_header(writer, bins as u32, options),
         |writer, group, bins| {
             let count = groups.counts[group];
             let data = &mut data[..count * REC];
             File::open(groups.path(group))?.read_exact(data)?;
-            if schema == Schema::V3 {
-                // A slot is identified by its tag alone: refuse a group in
-                // which two script keys share one, before placing anything.
-                tags.clear();
-                tags.extend(data.chunks_exact(REC).map(|record| {
-                    u64::from_le_bytes(schema.tag(options.tag_seed, &record[..script_hash_size]))
-                }));
-                sorted_tags.clone_from(&tags);
-                schema::check_group_tags("INDEX", group, &mut sorted_tags)?;
-            }
+            // A slot is identified by its tag alone: refuse a group in which
+            // two script keys share one, before placing anything.
+            tags.clear();
+            tags.extend(data.chunks_exact(REC).map(|record| {
+                u64::from_le_bytes(compute_tag_v3(
+                    options.tag_seed,
+                    &record[..script_hash_size],
+                ))
+            }));
+            sorted_tags.clone_from(&tags);
+            schema::check_group_tags("INDEX", group, &mut sorted_tags)?;
             // Local order is exactly the original input traversal. Remapping
             // global offsets to this compact buffer changes no hash or kick.
-            let table = build_index_cuckoo_table_for(
-                schema,
+            let table = build_index_cuckoo_table(
                 data,
                 &local_entries[..count],
                 group,
@@ -184,14 +165,7 @@ fn build_index_keyed<const REC: usize>(
                     writer.write_all(&[0; INDEX_SLOT_SIZE])?;
                 } else {
                     let offset = local as usize * REC;
-                    let tag = match schema {
-                        Schema::V2 => {
-                            compute_tag(options.tag_seed, &data[offset..offset + script_hash_size])
-                                .to_le_bytes()
-                        }
-                        Schema::V3 => tags[local as usize].to_le_bytes(),
-                    };
-                    writer.write_all(&tag)?;
+                    writer.write_all(&tags[local as usize].to_le_bytes())?;
                     writer.write_all(&data[offset + script_hash_size..offset + REC])?;
                 }
             }
@@ -213,14 +187,13 @@ pub(super) fn build_chunks(
     input: &Path,
     output: &Path,
     options: &ChunkCuckooOptions,
-    schema: Schema,
 ) -> Result<ChunkCuckooBuildReport, PipelineError> {
     let bytes = std::fs::metadata(input)?.len();
     if bytes % CHUNK_SIZE as u64 != 0 {
         return Err(PipelineError::InvalidChunksSize { bytes });
     }
     // Fail before spooling if the header magic cannot be formed.
-    schema.magic(
+    schema::magic(
         CHUNK_CUCKOO_MAGIC,
         header_anchor(options.snapshot_anchor, options.delta_anchor).as_ref(),
     )?;
@@ -243,7 +216,7 @@ pub(super) fn build_chunks(
         output,
         &groups.counts,
         CHUNK_SLOTS_PER_BIN,
-        |writer, bins| write_chunk_cuckoo_header_for(schema, writer, bins as u32, options),
+        |writer, bins| write_chunk_cuckoo_header(writer, bins as u32, options),
         |writer, group, bins| {
             let data = &mut data[..groups.counts[group] * CHUNK_SLOT_SIZE];
             File::open(groups.path(group))?.read_exact(data)?;

@@ -9,7 +9,7 @@
 //! where `CTxOut` is normal transaction-output serialization:
 //! `amount i64 little-endian || CompactSize(scriptPubKey.len) || scriptPubKey`.
 
-use bitcoin_hashes::{hash160, sha256, Hash};
+use bitcoin_hashes::{sha256, Hash};
 use coremuhash::MuHash3072;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use std::fmt;
@@ -23,29 +23,9 @@ pub const MAINNET_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
 pub const REGTEST_MAGIC: [u8; 4] = [0xfa, 0xbf, 0xb5, 0xda];
 pub const TESTNET3_MAGIC: [u8; 4] = [0x0b, 0x11, 0x09, 0x07];
 pub const SIGNET_MAGIC: [u8; 4] = [0x0a, 0x03, 0xcf, 0x40];
-pub const FLAT_UTXO_ENTRY_SIZE: u64 = 68;
-/// DB V3 flat record: a 32-byte `SHA-256(scriptPubKey)` key instead of the
-/// 20-byte HASH160.
+/// DB V3 flat UTXO record: a 32-byte `SHA-256(scriptPubKey)` key, txid(32),
+/// vout(4), amount(8), height(4).
 pub const FLAT_UTXO_ENTRY_SIZE_V3: u64 = 80;
-
-/// Script key of a flat UTXO record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScriptKey {
-    /// DB V2: `HASH160(scriptPubKey)`, 20 bytes.
-    #[default]
-    Hash160,
-    /// DB V3: `SHA-256(scriptPubKey)`, 32 bytes.
-    Sha256,
-}
-
-impl ScriptKey {
-    pub fn flat_entry_size(self) -> u64 {
-        match self {
-            ScriptKey::Hash160 => FLAT_UTXO_ENTRY_SIZE,
-            ScriptKey::Sha256 => FLAT_UTXO_ENTRY_SIZE_V3,
-        }
-    }
-}
 
 const NUM_SPECIAL_SCRIPTS: u64 = 6;
 const MAX_SCRIPT_SIZE: u64 = 10_000;
@@ -350,11 +330,11 @@ pub fn verify_muhash_with_progress(
     Ok(report)
 }
 
-/// Stream a Core snapshot into the legacy BitcoinPIR 68-byte flat UTXO
-/// format while verifying the full-set MuHash.
+/// Stream a Core snapshot into the DB V3 80-byte flat UTXO format while
+/// verifying the full-set MuHash.
 ///
 /// Output record layout:
-/// `HASH160(scriptPubKey) || txid || vout_le || amount_sats_le || height_le`.
+/// `SHA-256(scriptPubKey) || txid || vout_le || amount_sats_le || height_le`.
 /// The destination is created atomically: a temp file in the same directory is
 /// written first, and the final path is installed only after the expected
 /// muhash matches.
@@ -372,30 +352,12 @@ pub fn materialize_flat_utxo_set(
     )
 }
 
+/// [`materialize_flat_utxo_set`] reporting progress every
+/// `progress_interval` coins (0: never).
 pub fn materialize_flat_utxo_set_with_progress(
     snapshot_path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
     expected_display_hex: &str,
-    progress_interval: u64,
-    progress: impl FnMut(ScanProgress),
-) -> Result<FlatUtxoReport, SnapshotError> {
-    materialize_flat_utxo_set_keyed_with_progress(
-        snapshot_path,
-        output_path,
-        expected_display_hex,
-        ScriptKey::Hash160,
-        progress_interval,
-        progress,
-    )
-}
-
-/// [`materialize_flat_utxo_set_with_progress`] with the script key of the
-/// records chosen by the caller. The MuHash gate does not depend on it.
-pub fn materialize_flat_utxo_set_keyed_with_progress(
-    snapshot_path: impl AsRef<Path>,
-    output_path: impl AsRef<Path>,
-    expected_display_hex: &str,
-    script_key: ScriptKey,
     progress_interval: u64,
     mut progress: impl FnMut(ScanProgress),
 ) -> Result<FlatUtxoReport, SnapshotError> {
@@ -428,7 +390,6 @@ pub fn materialize_flat_utxo_set_keyed_with_progress(
         snapshot_path,
         &tmp_path,
         expected_display_hex,
-        script_key,
         progress_interval,
         &mut progress,
     );
@@ -448,7 +409,6 @@ fn materialize_flat_utxo_set_inner(
     snapshot_path: impl AsRef<Path>,
     tmp_path: &Path,
     expected_display_hex: &str,
-    script_key: ScriptKey,
     progress_interval: u64,
     progress: &mut impl FnMut(ScanProgress),
 ) -> Result<FlatUtxoReport, SnapshotError> {
@@ -460,7 +420,7 @@ fn materialize_flat_utxo_set_inner(
 
     while let Some(coin) = snapshot.next_coin()? {
         muhash.insert(&coin.muhash_preimage());
-        write_flat_utxo_entry(&mut writer, &coin, script_key)?;
+        write_flat_utxo_entry(&mut writer, &coin)?;
         coins += 1;
         report_progress(coins, header.coin_count, progress_interval, progress);
     }
@@ -479,7 +439,7 @@ fn materialize_flat_utxo_set_inner(
         header,
         coins,
         muhash_display_hex: actual,
-        flat_utxo_bytes: coins * script_key.flat_entry_size(),
+        flat_utxo_bytes: coins * FLAT_UTXO_ENTRY_SIZE_V3,
     })
 }
 
@@ -533,21 +493,9 @@ fn validate_expected_muhash(expected_display_hex: &str) -> Result<(), SnapshotEr
     Ok(())
 }
 
-fn write_flat_utxo_entry<W: Write>(
-    writer: &mut W,
-    coin: &Coin,
-    script_key: ScriptKey,
-) -> Result<(), SnapshotError> {
-    match script_key {
-        ScriptKey::Hash160 => {
-            let script_hash = hash160::Hash::hash(&coin.script_pubkey);
-            writer.write_all(&script_hash[..])?;
-        }
-        ScriptKey::Sha256 => {
-            let script_hash = sha256::Hash::hash(&coin.script_pubkey);
-            writer.write_all(&script_hash[..])?;
-        }
-    }
+fn write_flat_utxo_entry<W: Write>(writer: &mut W, coin: &Coin) -> Result<(), SnapshotError> {
+    let script_hash = sha256::Hash::hash(&coin.script_pubkey);
+    writer.write_all(&script_hash[..])?;
     writer.write_all(&coin.txid)?;
     writer.write_all(&coin.vout.to_le_bytes())?;
     writer.write_all(&coin.amount_sats.to_le_bytes())?;
@@ -811,10 +759,10 @@ mod tests {
         write_chain_anchor(&anchor, &report.header, 111).expect("write chain anchor");
 
         assert_eq!(report.coins, 115);
-        assert_eq!(report.flat_utxo_bytes, 115 * FLAT_UTXO_ENTRY_SIZE);
+        assert_eq!(report.flat_utxo_bytes, 115 * FLAT_UTXO_ENTRY_SIZE_V3);
         assert_eq!(
             std::fs::metadata(&out).unwrap().len(),
-            115 * FLAT_UTXO_ENTRY_SIZE
+            115 * FLAT_UTXO_ENTRY_SIZE_V3
         );
         assert_eq!(std::fs::metadata(&anchor).unwrap().len(), 36);
         let _ = std::fs::remove_dir_all(dir);
@@ -823,36 +771,28 @@ mod tests {
     #[test]
     fn materializes_db_v3_records_with_sha256_script_keys() {
         let dir = fresh_temp_dir("materialize-v3");
-        let v2 = dir.join("utxo_set_v2.bin");
-        let v3 = dir.join("utxo_set_v3.bin");
-        materialize_flat_utxo_set(REGTEST_FIXTURE, &v2, REGTEST_MUHASH).expect("materialize v2");
-        let report = materialize_flat_utxo_set_keyed_with_progress(
-            REGTEST_FIXTURE,
-            &v3,
-            REGTEST_MUHASH,
-            ScriptKey::Sha256,
-            0,
-            |_| {},
-        )
-        .expect("materialize v3");
+        let out = dir.join("utxo_set.bin");
+        let report =
+            materialize_flat_utxo_set(REGTEST_FIXTURE, &out, REGTEST_MUHASH).expect("materialize");
         assert_eq!(report.coins, 115);
-        assert_eq!(report.flat_utxo_bytes, 115 * FLAT_UTXO_ENTRY_SIZE_V3);
 
-        // Same coins in the same order; only the key differs, and it is the
-        // SHA-256 of the script the HASH160 key is taken from.
-        let v2 = std::fs::read(&v2).unwrap();
-        let v3 = std::fs::read(&v3).unwrap();
-        assert_eq!(v3.len() as u64, 115 * FLAT_UTXO_ENTRY_SIZE_V3);
+        // The coins of the snapshot in its order, each keyed by the SHA-256
+        // of its script.
+        let flat = std::fs::read(&out).unwrap();
+        assert_eq!(flat.len() as u64, 115 * FLAT_UTXO_ENTRY_SIZE_V3);
         let mut snapshot = SnapshotReader::open(REGTEST_FIXTURE).unwrap();
-        for (old, new) in v2.chunks_exact(68).zip(v3.chunks_exact(80)) {
+        for record in flat.chunks_exact(FLAT_UTXO_ENTRY_SIZE_V3 as usize) {
             let coin = snapshot.next_coin().unwrap().unwrap();
-            assert_eq!(new[..32], sha256::Hash::hash(&coin.script_pubkey)[..]);
-            assert_eq!(old[..20], hash160::Hash::hash(&coin.script_pubkey)[..]);
-            assert_eq!(new[32..], old[20..]);
+            assert_eq!(record[..32], sha256::Hash::hash(&coin.script_pubkey)[..]);
+            assert_eq!(record[32..64], coin.txid);
+            assert_eq!(record[64..68], coin.vout.to_le_bytes());
+            assert_eq!(record[68..76], coin.amount_sats.to_le_bytes());
+            assert_eq!(record[76..80], coin.height.to_le_bytes());
         }
+        assert!(snapshot.next_coin().unwrap().is_none());
         // Pinned against the reference builder's `utxo_set.bin` for this fixture.
         assert_eq!(
-            hex::encode(sha256::Hash::hash(&v3)),
+            hex::encode(sha256::Hash::hash(&flat)),
             "b43c35ec049a5c82cee2f89af521d9be290ddec86ee6beb0893534763ac8e044"
         );
         let _ = std::fs::remove_dir_all(dir);

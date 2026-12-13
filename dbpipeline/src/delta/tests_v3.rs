@@ -11,7 +11,7 @@ type Outpoint = ([u8; 32], u32);
 type Group = (Vec<Outpoint>, Vec<([u8; 32], u32, u64)>);
 
 // In-memory reference, with no sorting or record decoding shared with the
-// disk pipeline; the DB V3 form of the reference in `tests.rs`.
+// disk pipeline.
 fn reference(from: &[Coin], to: &[Coin], dust: u64) -> (Vec<u8>, DeltaBuildReport) {
     let mut old = BTreeMap::new();
     for coin in from {
@@ -80,7 +80,7 @@ fn write_flat(path: &Path, coins: &[Coin]) {
         bytes.extend_from_slice(&coin.amount.to_le_bytes());
         bytes.extend_from_slice(&coin.height.to_le_bytes());
     }
-    record_schema_marker(path, Schema::V3).unwrap();
+    record_schema_marker(path).unwrap();
     fs::write(path, bytes).unwrap();
 }
 
@@ -129,6 +129,13 @@ fn db_v3_external_sort_matches_the_in_memory_set_diff() {
     for coin in whale_from.iter_mut().chain(&mut whale_to) {
         coin.script_hash = [0; SCRIPT_HASH_SIZE_V3];
     }
+    // A target outpoint listed more than once: the first match is unchanged,
+    // the others are created.
+    let mut duplicate_to = vec![sample(1), sample(1), sample(1)];
+    duplicate_to[0].amount = u64::MAX;
+    duplicate_to[0].script_hash = [255; SCRIPT_HASH_SIZE_V3];
+    duplicate_to[1].amount = 577;
+    duplicate_to[2].amount = 576;
     let cases = [
         (vec![], vec![]),
         (from.clone(), vec![]),
@@ -136,6 +143,7 @@ fn db_v3_external_sort_matches_the_in_memory_set_diff() {
         (from.clone(), from.iter().cloned().rev().collect()),
         (from.clone(), to.clone()),
         (whale_from, whale_to),
+        (vec![sample(1)], duplicate_to),
     ];
     for (case, (from, to)) in cases.into_iter().enumerate() {
         for dust in [0, 576, u64::MAX] {
@@ -209,6 +217,47 @@ fn db_v3_external_sort_matches_the_in_memory_set_diff() {
     ));
     assert!(!output.exists());
 
+    assert!(!fixture.0.join("duplicate-source.sort").exists());
+
+    // The public path preserves existing output and cleans up on invalid input.
+    write_flat(&from_path, &from);
+    fs::write(&output, b"keep").unwrap();
+    assert!(matches!(
+        build_grouped_delta_from_flat_sets(
+            &from_path,
+            &to_path,
+            &output,
+            &DeltaBuildOptions::default()
+        ),
+        Err(PipelineError::OutputExists(_))
+    ));
+    assert_eq!(fs::read(&output).unwrap(), b"keep");
+    fs::remove_file(&output).unwrap();
+    fs::write(&from_path, [0; FLAT_UTXO_ENTRY_SIZE_V3 - 1]).unwrap();
+    assert!(matches!(
+        build_grouped_delta_from_flat_sets(
+            &from_path,
+            &to_path,
+            &output,
+            &DeltaBuildOptions::default()
+        ),
+        Err(PipelineError::InvalidRecordFileSize { .. })
+    ));
+    assert!(!output.exists());
+    assert!(!temp_path(&output).exists());
+    write_flat(&from_path, &from);
+    let scratch_path = PathBuf::from(format!("{}.sort", temp_path(&output).display()));
+    fs::create_dir(&scratch_path).unwrap();
+    fs::write(scratch_path.join("keep"), b"keep").unwrap();
+    assert!(build_grouped_delta_from_flat_sets(
+        &from_path,
+        &to_path,
+        &output,
+        &DeltaBuildOptions::default()
+    )
+    .is_err());
+    assert_eq!(fs::read(scratch_path.join("keep")).unwrap(), b"keep");
+
     // A partial temporary record is an error, not silent EOF.
     assert!(read_record::<COIN_V3>(&mut Cursor::new(vec![0; COIN_V3 - 1])).is_err());
     let mut partial = [0u8; 48];
@@ -219,7 +268,7 @@ fn db_v3_external_sort_matches_the_in_memory_set_diff() {
 }
 
 #[test]
-fn db_v3_delta_stages_are_marked_and_refuse_the_other_schema() {
+fn db_v3_delta_stages_are_marked_and_refuse_unmarked_inputs() {
     let fixture = fixture("stages");
     let dir = &fixture.0;
     let from: Vec<_> = (0..127).map(|i| sample(i * 37 % 127)).collect();
@@ -239,50 +288,32 @@ fn db_v3_delta_stages_are_marked_and_refuse_the_other_schema() {
 
     // Grouped delta: both inputs must be DB V3; the output is marked.
     let grouped = dir.join(DELTA_GROUPED_FILENAME);
-    mismatch(
-        build_grouped_delta_from_flat_sets(&from_path, &to_path, &grouped, &Default::default())
-            .map(drop),
-        "V2 set-diff of V3 flat records",
-    );
     let unmarked = dir.join("unmarked.bin");
     fs::copy(&to_path, &unmarked).unwrap();
     for (a, b) in [(&unmarked, &to_path), (&from_path, &unmarked)] {
         mismatch(
-            build_grouped_delta_from_flat_sets_with_schema(
-                a,
-                b,
-                &grouped,
-                &Default::default(),
-                Schema::V3,
-            )
-            .map(drop),
-            "V3 set-diff of an unmarked flat file",
+            build_grouped_delta_from_flat_sets(a, b, &grouped, &Default::default()).map(drop),
+            "set-diff of an unmarked flat file",
         );
     }
     assert!(!grouped.exists());
     assert!(!schema_marker_path(&grouped).exists());
-    let report = build_grouped_delta_from_flat_sets_with_schema(
-        &from_path,
-        &to_path,
-        &grouped,
-        &Default::default(),
-        Schema::V3,
-    )
-    .unwrap();
+    let report =
+        build_grouped_delta_from_flat_sets(&from_path, &to_path, &grouped, &Default::default())
+            .unwrap();
     assert_eq!(report, expected_report);
     assert_eq!(fs::read(&grouped).unwrap(), expected);
     assert_eq!(fs::read(schema_marker_path(&grouped)).unwrap(), b"3\n");
     // A truncated flat file is reported with the DB V3 record size.
     let short = dir.join("short.bin");
-    record_schema_marker(&short, Schema::V3).unwrap();
+    record_schema_marker(&short).unwrap();
     fs::write(&short, [0; 68]).unwrap();
     assert!(matches!(
-        build_grouped_delta_from_flat_sets_with_schema(
+        build_grouped_delta_from_flat_sets(
             &short,
             &to_path,
             dir.join("short-delta.bin"),
-            &Default::default(),
-            Schema::V3,
+            &Default::default()
         ),
         Err(PipelineError::InvalidRecordFileSize {
             bytes: 68,
@@ -295,13 +326,7 @@ fn db_v3_delta_stages_are_marked_and_refuse_the_other_schema() {
     // Chunks and INDEX records.
     let chunks = dir.join(UTXO_CHUNKS_FILENAME);
     let index = dir.join(UTXO_CHUNKS_INDEX_FILENAME);
-    mismatch(
-        build_delta_chunks(&grouped, &chunks, &index).map(drop),
-        "V2 delta chunks of a V3 grouped delta",
-    );
-    assert!(!chunks.exists() && !index.exists());
-    let chunk_report =
-        build_delta_chunks_with_schema(&grouped, &chunks, &index, Schema::V3).unwrap();
+    let chunk_report = build_delta_chunks(&grouped, &chunks, &index).unwrap();
     assert_eq!(chunk_report.scripts, expected_report.scripts_changed);
     assert_eq!(chunk_report.index_entries, expected_report.scripts_changed);
     assert_eq!(
@@ -317,8 +342,7 @@ fn db_v3_delta_stages_are_marked_and_refuse_the_other_schema() {
     let mut pos = 4;
     let mut next_chunk = 0u32;
     for record in index_bytes.chunks_exact(INDEX_RECORD_SIZE_V3) {
-        let (script, body) =
-            read_delta_group_body(&expected, &mut pos, &grouped, SCRIPT_HASH_SIZE_V3).unwrap();
+        let (script, body) = read_delta_group_body(&expected, &mut pos, &grouped).unwrap();
         assert_eq!(&record[..32], script);
         assert_eq!(
             u32::from_le_bytes(record[32..36].try_into().unwrap()),
@@ -336,19 +360,14 @@ fn db_v3_delta_stages_are_marked_and_refuse_the_other_schema() {
 
     // Onion packing: 39-byte records, a 256-byte path area left zero.
     let onion = dir.join("onion");
-    mismatch(
-        build_delta_onion_pack(&grouped, &onion, &Default::default()).map(drop),
-        "V2 Onion pack of a V3 grouped delta",
-    );
     let entry_size = ONION_MERKLE_PATH_BYTES + 64;
-    let pack = build_delta_onion_pack_with_schema(
+    let pack = build_delta_onion_pack(
         &grouped,
         &onion,
         &OnionPackOptions {
             entry_size,
             ..Default::default()
         },
-        Schema::V3,
     )
     .unwrap();
     assert_eq!(pack.scripts, expected_report.scripts_changed);
@@ -386,35 +405,31 @@ fn db_v3_delta_stages_are_marked_and_refuse_the_other_schema() {
     write_flat(&heavy_from, &heavy(&from));
     write_flat(&heavy_to, &heavy(&to));
     let heavy_grouped = dir.join("heavy_delta.bin");
-    let heavy_report = build_grouped_delta_from_flat_sets_with_schema(
+    let heavy_report = build_grouped_delta_from_flat_sets(
         &heavy_from,
         &heavy_to,
         &heavy_grouped,
         &Default::default(),
-        Schema::V3,
     )
     .unwrap();
     let heavy_bytes = fs::read(&heavy_grouped).unwrap();
     let mut pos = 4;
     let mut lengths = Vec::new();
     for _ in 0..heavy_report.scripts_changed {
-        let (_, body) =
-            read_delta_group_body(&heavy_bytes, &mut pos, &heavy_grouped, SCRIPT_HASH_SIZE_V3)
-                .unwrap();
+        let (_, body) = read_delta_group_body(&heavy_bytes, &mut pos, &heavy_grouped).unwrap();
         lengths.push(body.len());
     }
     let payload = 3;
     let whales = lengths.iter().filter(|&&n| n > 255 * payload).count() as u64;
     assert_eq!(whales, 1, "{lengths:?}");
     let tiny = dir.join("onion-tiny");
-    let tiny_pack = build_delta_onion_pack_with_schema(
+    let tiny_pack = build_delta_onion_pack(
         &heavy_grouped,
         &tiny,
         &OnionPackOptions {
             entry_size: ONION_MERKLE_PATH_BYTES + payload,
             ..Default::default()
         },
-        Schema::V3,
     )
     .unwrap();
     assert_eq!(tiny_pack.whale_spks_excluded, 1);
@@ -432,39 +447,31 @@ fn db_v3_delta_stages_are_marked_and_refuse_the_other_schema() {
     }
     // The same script needs more than 255 chunks of 40 bytes only if its
     // delta is longer than 10,200 bytes; here it is listed, not skipped.
-    let heavy_chunks = build_delta_chunks_with_schema(
+    let heavy_chunks = build_delta_chunks(
         &heavy_grouped,
         dir.join("heavy_chunks.bin"),
         dir.join("heavy_index.bin"),
-        Schema::V3,
     )
     .unwrap();
     assert_eq!(heavy_chunks.skipped_too_large, 0);
     assert!(lengths.iter().all(|&n| n <= 255 * CHUNK_SIZE));
 
-    // A DB V2 grouped delta is refused by the DB V3 stages.
-    let v2_grouped = dir.join("v2-delta.bin");
-    fs::copy(&grouped, &v2_grouped).unwrap();
+    // An unmarked grouped delta is refused.
+    let unmarked_grouped = dir.join("unmarked-delta.bin");
+    fs::copy(&grouped, &unmarked_grouped).unwrap();
     mismatch(
-        build_delta_chunks_with_schema(
-            &v2_grouped,
-            dir.join("a.bin"),
-            dir.join("b.bin"),
-            Schema::V3,
-        )
-        .map(drop),
-        "V3 delta chunks of an unmarked grouped delta",
+        build_delta_chunks(&unmarked_grouped, dir.join("a.bin"), dir.join("b.bin")).map(drop),
+        "delta chunks of an unmarked grouped delta",
     );
     mismatch(
-        build_delta_onion_pack_with_schema(
-            &v2_grouped,
-            dir.join("onion-v2"),
+        build_delta_onion_pack(
+            &unmarked_grouped,
+            dir.join("onion-unmarked"),
             &Default::default(),
-            Schema::V3,
         )
         .map(drop),
-        "V3 Onion pack of an unmarked grouped delta",
+        "Onion pack of an unmarked grouped delta",
     );
     assert!(!dir.join("a.bin").exists() && !dir.join("b.bin").exists());
-    assert!(!dir.join("onion-v2").exists());
+    assert!(!dir.join("onion-unmarked").exists());
 }

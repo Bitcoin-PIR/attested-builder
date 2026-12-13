@@ -2,8 +2,8 @@ use sha2::{Digest, Sha256};
 
 pub const PARAMS_HASH_V3_DOMAIN: &[u8] = b"BPIR_BUILD_PARAMS_V3\0";
 
-/// Rootbundle-local encoding of the DB V3 build parameters. Kept separate
-/// from V1/V2 so all historical golden encodings remain unchanged.
+/// Canonical encoding of the DB V3 build parameters, committed by a root
+/// bundle's `params_hash`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuildParamsV3 {
     pub index_bins_per_table: u32,
@@ -15,7 +15,8 @@ pub struct BuildParamsV3 {
 }
 
 impl BuildParamsV3 {
-    /// Same argument order as [`crate::BuildParamsV2::current_snapshot`].
+    /// The DB V3 layout constants with the sizing values that vary by
+    /// database instance passed explicitly.
     pub fn current(
         index_bins_per_table: u32,
         chunk_bins_per_table: u32,
@@ -48,9 +49,9 @@ impl BuildParamsV3 {
         // An Onion bin ends in 8 levels of binary Merkle siblings; the slots
         // fill what is left.
         let slots = (self.onion_entry_size.saturating_sub(8 * 32) / 15) as u16;
-        // The V2 trailer order: record size, slot size, slots per bin, CHUNK
-        // groups, bucket Merkle arity, Merkle hash size; then the Onion
-        // Merkle sibling levels stored in each bin, and the Onion Merkle arity.
+        // Onion INDEX record size, slot size, slots per bin, CHUNK groups,
+        // bucket Merkle arity, Merkle hash size, the Onion Merkle sibling
+        // levels stored in each bin, and the Onion Merkle arity.
         for n in [39u16, 15, slots, 80, 8, 32, 8, 2] {
             put_u16(&mut out, n);
         }

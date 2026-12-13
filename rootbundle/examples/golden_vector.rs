@@ -1,13 +1,13 @@
 use ed25519_dalek::SigningKey;
 use rootbundle::{
-    sign_root_bundle, BuildKind, BuildParamsV2, ChainAnchor, NamedRoot,
-    RootBundlePayload, SignedRootBundle,
+    sign_root_bundle, BuildKind, ChainAnchor, NamedRoot, RootBundlePayload, SignedRootBundle,
 };
 
+/// The `params_hash` field of the vector: an opaque 32-byte value to the
+/// payload encoding.
+const VECTOR_PARAMS_HASH: &str = "375e7a9fed689aea244526915a84a503d074158ec1f28fee50c537e4408e4f6c";
+
 fn main() {
-    let params = BuildParamsV2::current_snapshot(
-        565_684, 1_064_454, 3_328, 815_432, 612_345, 1_345_678,
-    );
     let payload = RootBundlePayload {
         network_magic: [0xf9, 0xbe, 0xb4, 0xd9],
         build_kind: BuildKind::Snapshot,
@@ -22,7 +22,7 @@ fn main() {
         utxo_muhash: [0xcd; 32],
         dust_threshold_sats: 576,
         max_utxos_per_spk: 100,
-        params_hash: params.params_hash(),
+        params_hash: hex::decode(VECTOR_PARAMS_HASH).unwrap().try_into().unwrap(),
         issued_at: 1_780_000_000,
         roots: vec![
             NamedRoot {

@@ -8,38 +8,19 @@ use std::io::BufRead;
 use crate::external_sort::{read_record, reader, writer, Limits, Scratch, Sorter};
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod tests_v3;
 
 // Numeric sort fields use big endian; the output retains the legacy varints.
-// `K` is the script key width: 20 bytes in DB V2, 32 in DB V3.
+// `K` is the script key width, 32 bytes.
 // Outpoint (`COIN` = 52 + K): txid(32), vout(4), input ordinal(8),
 // script hash(K), amount(8).
 // Change (`CHANGE` = K + 45): script hash(K), spent/new(1), txid(32),
 // vout(4), amount(8).
 // Per-script count (K + 16): script hash(K), spent(8), created(8).
-const COIN_V2: usize = 72;
-const CHANGE_V2: usize = 65;
 const COIN_V3: usize = 84;
 const CHANGE_V3: usize = 77;
 
 pub(super) fn build(
-    from_path: &Path,
-    to_path: &Path,
-    output: &Path,
-    options: &DeltaBuildOptions,
-) -> Result<DeltaBuildReport, PipelineError> {
-    build_keyed::<SCRIPT_HASH_SIZE, COIN_V2, CHANGE_V2>(
-        from_path,
-        to_path,
-        output,
-        options,
-        Limits::default(),
-    )
-}
-
-pub(super) fn build_v3(
     from_path: &Path,
     to_path: &Path,
     output: &Path,
@@ -52,18 +33,6 @@ pub(super) fn build_v3(
         options,
         Limits::default(),
     )
-}
-
-/// DB V2 form of [`build_keyed`], kept for the differential tests.
-#[cfg(test)]
-fn build_with_limits(
-    from_path: &Path,
-    to_path: &Path,
-    output: &Path,
-    options: &DeltaBuildOptions,
-    limits: Limits,
-) -> Result<DeltaBuildReport, PipelineError> {
-    build_keyed::<SCRIPT_HASH_SIZE, COIN_V2, CHANGE_V2>(from_path, to_path, output, options, limits)
 }
 
 fn build_keyed<const K: usize, const COIN: usize, const CHANGE: usize>(

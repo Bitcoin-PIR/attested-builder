@@ -6,33 +6,9 @@ use crate::external_sort::{read_record, reader, Limits, Scratch, Sorter};
 #[cfg(test)]
 mod tests;
 
-/// DB V2 form of [`visit_keyed`], kept for the differential tests.
-#[cfg(test)]
-pub(super) fn visit(
-    input: &Path,
-    output: &Path,
-    options: &UtxoChunkBuildOptions,
-    emit: impl FnMut([u8; SCRIPT_HASH_SIZE], usize, Vec<ShortenedEntry>) -> Result<(), PipelineError>,
-) -> Result<u64, PipelineError> {
-    visit_with_limits(input, output, options, Limits::default(), emit)
-}
-
-#[cfg(test)]
-fn visit_with_limits(
-    input: &Path,
-    output: &Path,
-    options: &UtxoChunkBuildOptions,
-    limits: Limits,
-    emit: impl FnMut([u8; SCRIPT_HASH_SIZE], usize, Vec<ShortenedEntry>) -> Result<(), PipelineError>,
-) -> Result<u64, PipelineError> {
-    visit_keyed_with_limits::<SCRIPT_HASH_SIZE, GROUP_SORT_RECORD_SIZE>(
-        input, output, options, limits, emit,
-    )
-}
-
 /// Visit the script groups of a flat UTXO set with `K`-byte script keys.
 /// `R` is the sort record: partition(1), script(`K`), input ordinal(8),
-/// shortened entry(48). It is 77 bytes for DB V2 and 89 for DB V3.
+/// shortened entry(48): 89 bytes for 32-byte keys.
 pub(super) fn visit_keyed<const K: usize, const R: usize>(
     input: &Path,
     output: &Path,

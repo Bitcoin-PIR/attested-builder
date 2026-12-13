@@ -249,7 +249,7 @@ mod tests {
             utxo_muhash: [0xcd; 32],
             dust_threshold_sats: dbpipeline::DUST_THRESHOLD_SATS,
             max_utxos_per_spk: dbpipeline::MAX_UTXOS_PER_SPK as u32,
-            params_hash: rootbundle::BuildParamsV1::current_snapshot(8, 16, 3_328).params_hash(),
+            params_hash: rootbundle::BuildParamsV3::current(8, 16, 3_328, 1, 1, 1).params_hash(),
             issued_at: 1_800_000_000,
             roots: vec![
                 rootbundle::NamedRoot {

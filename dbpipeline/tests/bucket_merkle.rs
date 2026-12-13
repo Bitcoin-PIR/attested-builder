@@ -58,9 +58,8 @@ fn write_table(path: &Path, index: bool, anchor_bytes: usize) {
     };
     let magic = magic
         ^ match anchor_bytes {
-            0 => 0,
-            CHAIN_ANCHOR_BYTES => ANCHOR_MAGIC_SNAPSHOT_XOR,
-            DELTA_ANCHOR_BYTES => ANCHOR_MAGIC_DELTA_XOR,
+            CHAIN_ANCHOR_BYTES => ANCHOR_MAGIC_V3_SNAPSHOT_XOR,
+            DELTA_ANCHOR_BYTES => ANCHOR_MAGIC_V3_DELTA_XOR,
             _ => unreachable!(),
         };
     let mut header = vec![0xa5; header_size + anchor_bytes];
@@ -91,7 +90,7 @@ fn bucket_merkle_compatibility() {
     let fixture = Fixture(dir);
     let index = fixture.0.join("index.bin");
     let chunk = fixture.0.join("chunk.bin");
-    for anchor_bytes in [0, CHAIN_ANCHOR_BYTES, DELTA_ANCHOR_BYTES] {
+    for anchor_bytes in [CHAIN_ANCHOR_BYTES, DELTA_ANCHOR_BYTES] {
         write_table(&index, true, anchor_bytes);
         write_table(&chunk, false, anchor_bytes);
         let out = fixture.0.join(format!("merkle-{anchor_bytes}"));

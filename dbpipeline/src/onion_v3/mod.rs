@@ -25,6 +25,19 @@ const ENTRY_LEAF_DOMAIN: &[u8] = b"BPIR_ONION_ENTRY_V3\0";
 const SUPER_ROOT_DOMAIN: &[u8] = b"BPIR_ONION_SUPER_ROOT_V3\0";
 /// Arity written in a tree-top record.
 const TREE_ARITY: u16 = 2;
+/// Onion files that a DB V3 full-build directory never holds: the NTT forms
+/// a serving host derives, and the bin-hash and sibling-row files of the DB
+/// V2 Onion Merkle.
+const FOREIGN_ONION_FILES: [(&str, &str); 8] = [
+    ("NTT-form", "onion_shared_ntt.bin"),
+    ("NTT-form", "onion_index_all.bin"),
+    ("NTT-form", "merkle_onion_sib_index.bin"),
+    ("NTT-form", "merkle_onion_sib_data.bin"),
+    ("DB V2", "onion_index_bin_hashes.bin"),
+    ("DB V2", "onion_data_bin_hashes.bin"),
+    ("DB V2", "merkle_onion_sib_rows_index.bin"),
+    ("DB V2", "merkle_onion_sib_rows_data.bin"),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnionMerkleV3BuildReport {
@@ -117,8 +130,8 @@ impl Tree {
     }
 }
 
-/// One tree's tree-top record: the per-tree layout of the DB V2 blob with a
-/// single cached level, the level-8 nodes.
+/// One tree's tree-top record: cache-from level (8), node count, arity (2),
+/// one cached level (the level-8 nodes), its node count and its nodes.
 fn write_tree_top(out: &mut Vec<u8>, tree: &Tree) {
     let top = tree.top();
     out.push(ONION_IN_BIN_MERKLE_LEVELS as u8);
@@ -176,22 +189,15 @@ fn invalid(message: String) -> PipelineError {
     PipelineError::InvalidExistingOnionLayout(message)
 }
 
-/// Anchor length of a DB V3 Onion header; a DB V2 or legacy magic is the
-/// other schema's file, anything else is not an Onion header.
-fn v3_anchor_len(path: &Path, magic: u64, legacy_magic: u64) -> Result<usize, PipelineError> {
-    if let Some(len) = Schema::V3.anchor_len(magic, legacy_magic) {
-        return Ok(len);
-    }
-    if Schema::V2.anchor_len(magic, legacy_magic).is_some() {
-        return Err(PipelineError::SchemaMismatch {
-            path: path.to_path_buf(),
-            reason: format!("header magic 0x{magic:016x} is a DB V2 table, not DB V3"),
-        });
-    }
-    Err(invalid(format!(
-        "{} has unknown Onion header magic 0x{magic:016x}",
-        path.display()
-    )))
+/// Anchor length of a DB V3 Onion header; any other magic is not a DB V3
+/// Onion header.
+fn v3_anchor_len(path: &Path, magic: u64, base_magic: u64) -> Result<usize, PipelineError> {
+    schema::anchor_len(magic, base_magic).ok_or_else(|| {
+        invalid(format!(
+            "{} has unknown Onion header magic 0x{magic:016x}",
+            path.display()
+        ))
+    })
 }
 
 /// Read and cross-check `onion_index_meta.bin` and the header of
@@ -298,7 +304,7 @@ fn read_layout(
         }
     };
     validate_onion_entry_size(entry_size)?;
-    let payload = Schema::V3.onion_payload_size(entry_size)?;
+    let payload = schema::onion_payload_size(entry_size)?;
     if index_bins_bytes != total_index_bins * entry_size as u64 {
         return Err(invalid(format!(
             "{} length does not match index geometry",
@@ -342,8 +348,9 @@ fn read_layout(
 /// their final bytes exist only afterwards. `onion_index_meta.bin` is read
 /// beside the INDEX bins and `onion_chunk_cuckoo.bin` beside the packed
 /// entries; both must carry a DB V3 header. Every path area must still be
-/// zero, as the packing and INDEX stages leave it, so a DB V2 file or a file
-/// that already holds paths is refused before anything is written.
+/// zero, as the packing and INDEX stages leave it, so a file that already
+/// holds paths, or data where a path belongs, is refused before anything is
+/// written.
 pub fn build_onion_merkle_v3(
     index_bins_path: impl AsRef<Path>,
     packed_path: impl AsRef<Path>,
@@ -354,7 +361,7 @@ pub fn build_onion_merkle_v3(
     let packed_path = packed_path.as_ref();
     let out_dir = out_dir.as_ref();
     validate_onion_entry_size(entry_size)?;
-    Schema::V3.onion_payload_size(entry_size)?;
+    schema::onion_payload_size(entry_size)?;
     let layout = read_layout(
         &index_bins_path.with_file_name(ONION_INDEX_META_FILENAME),
         &packed_path.with_file_name(ONION_CHUNK_CUCKOO_FILENAME),
@@ -495,44 +502,23 @@ fn require_empty_path(path: &Path, path_area: &[u8]) -> Result<(), PipelineError
 /// Strictly verify a freshly built DB V3 Onion directory and recover its
 /// query dimensions from the final files; no build log is trusted.
 ///
-/// The directory must hold the raw DB V3 tables and none of the NTT-form
-/// tables, DB V2 bin hashes or sibling rows. Every leaf is recomputed from
+/// The directory must hold the raw DB V3 tables and none of the
+/// [`FOREIGN_ONION_FILES`]. Every leaf is recomputed from
 /// its payload, every in-bin path is compared with the tree those leaves
 /// give, and the tree-tops, roots and super-root must be exactly the ones
 /// that follow. The CHUNK cuckoo table must place every packed entry in its
 /// three PBC groups at a bin one of its hash functions maps it to.
 pub fn inspect_full_build_onion_layout_v3(
     dir: impl AsRef<Path>,
-) -> Result<ExistingOnionLayoutV2, PipelineError> {
+) -> Result<OnionLayout, PipelineError> {
     let dir = dir.as_ref();
-    for (kind, names) in [
-        (
-            "NTT-form",
-            [
-                ONION_SHARED_NTT_FILENAME,
-                ONION_INDEX_ALL_FILENAME,
-                ONION_MERKLE_SIB_INDEX_FILENAME,
-                ONION_MERKLE_SIB_DATA_FILENAME,
-            ],
-        ),
-        (
-            "DB V2",
-            [
-                ONION_INDEX_BIN_HASHES_FILENAME,
-                ONION_DATA_BIN_HASHES_FILENAME,
-                ONION_MERKLE_SIB_ROWS_INDEX_FILENAME,
-                ONION_MERKLE_SIB_ROWS_DATA_FILENAME,
-            ],
-        ),
-    ] {
-        for name in names {
-            let path = dir.join(name);
-            if path.exists() {
-                return Err(invalid(format!(
-                    "unexpected {kind} Onion artifact in raw DB V3 full-build output: {}",
-                    path.display()
-                )));
-            }
+    for (kind, name) in FOREIGN_ONION_FILES {
+        let path = dir.join(name);
+        if path.exists() {
+            return Err(invalid(format!(
+                "unexpected {kind} Onion artifact in raw DB V3 full-build output: {}",
+                path.display()
+            )));
         }
     }
     let packed_path = dir.join(ONION_PACKED_ENTRIES_FILENAME);
@@ -641,7 +627,7 @@ pub fn inspect_full_build_onion_layout_v3(
         }
     }
 
-    Ok(ExistingOnionLayoutV2 {
+    Ok(OnionLayout {
         total_packed_entries: layout.total_packed_entries,
         entry_size: entry_size as u32,
         index_bins_per_table: layout.index_bins as u32,
