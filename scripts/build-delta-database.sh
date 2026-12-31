@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a deterministic BitcoinPIR DB V3 delta database from two Core
+# Build a deterministic BitcoinPIR DB V4 delta database from two Core
 # dumptxoutset snapshots.
 #
 # Required environment:
@@ -17,7 +17,7 @@
 #   deterministic set-diff inside this process -> delta_grouped.bin
 #   delta_grouped.bin -> PIR DB Merkle roots -> root bundle/evidence.
 #
-# A DB V3 delta is a full build attested by BuildEvidence v3, as in
+# A DB V4 delta is a full build attested by BuildEvidence v4, as in
 # build-snapshot-database.sh.
 #
 # Common optional environment mirrors build-snapshot-database.sh:
@@ -25,9 +25,9 @@
 #   WRITE_RECEIPT, BIN, SKIP_CARGO_BUILD, RELEASE, STAGE_SERVER_DB,
 #   WRITE_BUILD_EVIDENCE, BUILDER_GIT_COMMIT, TEE_PLATFORM,
 #   TEE_IMAGE_MEASUREMENT, EMIT_SEV_SNP_QUOTE.
-#   DB_SCHEMA         Unset or 3: DB V3, the only schema.
+#   DB_SCHEMA         Unset or 4: DB V4, the only schema.
 #   ROOTS_ONLY        Unset or 0; a truthy value is refused.
-#   BUILD_EVIDENCE_VERSION Unset or 3, the only version accepted.
+#   BUILD_EVIDENCE_VERSION Unset or 4, the only version accepted.
 #   ONION_ENTRY_SIZE defaults to 7680.
 #
 # OnionPIR: as in build-snapshot-database.sh, this script produces and binds
@@ -302,7 +302,18 @@ stage_server_db() {
         merkle_onion_sib_rows_data.bin \
         merkle_onion_sib_rows_index.bin; do
         [[ ! -e "$out_dir/$v2_rel" ]] ||
-            fail "refusing to stage DB V2 Onion artifact in a DB V3 server-db: $out_dir/$v2_rel"
+            fail "refusing to stage DB V2 Onion artifact in a DB V4 server-db: $out_dir/$v2_rel"
+    done
+    # Legacy DPF cuckoo / bucket-Merkle artifacts are not part of DB V4.
+    local dpf_rel
+    for dpf_rel in \
+        batch_pir_cuckoo.bin \
+        chunk_pir_cuckoo.bin \
+        merkle_bucket_root.bin \
+        merkle_bucket_roots.bin \
+        merkle_bucket_tree_tops.bin; do
+        [[ ! -e "$out_dir/$dpf_rel" ]] ||
+            fail "refusing to stage legacy DPF artifact in a DB V4 server-db: $out_dir/$dpf_rel"
     done
     local raw_onion_files=(
         onion_chunk_cuckoo.bin
@@ -315,11 +326,6 @@ stage_server_db() {
     )
     local fixed_files=(
         delta_anchor.bin
-        batch_pir_cuckoo.bin
-        chunk_pir_cuckoo.bin
-        merkle_bucket_root.bin
-        merkle_bucket_roots.bin
-        merkle_bucket_tree_tops.bin
         "${raw_onion_files[@]}"
     )
 
@@ -328,8 +334,6 @@ stage_server_db() {
         stage_server_db_file "$out_dir" "$server_dir" "$rel"
     done
 
-    [[ -f "$server_dir/batch_pir_cuckoo.bin" ]] || fail "server DB missing batch_pir_cuckoo.bin"
-    [[ -f "$server_dir/chunk_pir_cuckoo.bin" ]] || fail "server DB missing chunk_pir_cuckoo.bin"
     for rel in "${raw_onion_files[@]}"; do
         [[ -f "$server_dir/$rel" ]] || fail "server DB missing required raw Onion file: $rel"
     done
@@ -345,7 +349,7 @@ stage_direct_oram_inputs() {
     local index_bytes chunk_bytes index_records chunk_records
     # 32-byte script keys, 37-byte INDEX records, [direct_oram] version 2.
     local index_record_size=37 direct_version=2 script_hash_len=32
-    [[ -f "$index_src.schema" ]] || fail "Direct ORAM INDEX source is not marked DB V3: $index_src"
+    [[ -f "$index_src.schema" ]] || fail "Direct ORAM INDEX source is not marked DB V4: $index_src"
 
     [[ -f "$index_src" ]] || fail "Direct ORAM source missing: $index_src"
     [[ -f "$chunk_src" ]] || fail "Direct ORAM source missing: $chunk_src"
@@ -445,10 +449,10 @@ require_env NETWORK_MAGIC
 [[ "$TO_ANCHOR_HEIGHT" =~ ^[0-9]+$ ]] || fail "TO_ANCHOR_HEIGHT must be an integer"
 ((FROM_ANCHOR_HEIGHT < TO_ANCHOR_HEIGHT)) || fail "FROM_ANCHOR_HEIGHT must be < TO_ANCHOR_HEIGHT"
 
-# DB V3 is the only schema: DB_SCHEMA may be unset or 3.
-case "${DB_SCHEMA:-3}" in
-    3) DB_SCHEMA=3 ;;
-    *) fail "DB_SCHEMA must be 3 (DB V3 is the only schema), got: $DB_SCHEMA" ;;
+# DB V4 is the only schema: DB_SCHEMA may be unset or 4.
+case "${DB_SCHEMA:-4}" in
+    4) DB_SCHEMA=4 ;;
+    *) fail "DB_SCHEMA must be 4 (DB V4 is the only schema), got: $DB_SCHEMA" ;;
 esac
 CORE_VERSION=${CORE_VERSION:-unknown}
 ONION_ENTRY_SIZE=${ONION_ENTRY_SIZE:-7680}
@@ -456,16 +460,16 @@ ISSUED_AT=${ISSUED_AT:-0}
 RELEASE=${RELEASE:-1}
 SKIP_CARGO_BUILD=${SKIP_CARGO_BUILD:-0}
 WRITE_RECEIPT=${WRITE_RECEIPT:-auto}
-# DB V3 has one contract: a full build attested by BuildEvidence v3.
+# DB V4 has one contract: a full build attested by BuildEvidence v4.
 ROOTS_ONLY=${ROOTS_ONLY:-0}
-BUILD_EVIDENCE_VERSION=${BUILD_EVIDENCE_VERSION:-3}
+BUILD_EVIDENCE_VERSION=${BUILD_EVIDENCE_VERSION:-4}
 if is_truthy "$ROOTS_ONLY"; then
-    fail "ROOTS_ONLY=$ROOTS_ONLY is refused: a DB V3 delta is a full delta build"
+    fail "ROOTS_ONLY=$ROOTS_ONLY is refused: a DB V4 delta is a full delta build"
 fi
-[[ "$BUILD_EVIDENCE_VERSION" == "3" ]] ||
-    fail "BUILD_EVIDENCE_VERSION must be 3 (BuildEvidence v3 attests a DB V3 build), got: $BUILD_EVIDENCE_VERSION"
+[[ "$BUILD_EVIDENCE_VERSION" == "4" ]] ||
+    fail "BUILD_EVIDENCE_VERSION must be 4 (BuildEvidence v4 attests a DB V4 build), got: $BUILD_EVIDENCE_VERSION"
 STAGE_SERVER_DB=${STAGE_SERVER_DB:-1}
-is_truthy "$STAGE_SERVER_DB" || fail "STAGE_SERVER_DB=1 is required: a DB V3 build stages server-db/"
+is_truthy "$STAGE_SERVER_DB" || fail "STAGE_SERVER_DB=1 is required: a DB V4 build stages server-db/"
 if is_truthy "${RUN_ONION_FFI:-0}"; then
     fail "RUN_ONION_FFI is gone: the NTT tables are derived on the serving host, not built here"
 fi
@@ -512,7 +516,7 @@ ENV_FILE="$OUT_DIR/build.env"
     printf 'builder_git_commit=%s\n' "$BUILDER_GIT_COMMIT"
     printf 'tee_platform=%s\n' "$TEE_PLATFORM"
     printf 'tee_image_measurement=%s\n' "$TEE_IMAGE_MEASUREMENT"
-    printf 'db_schema=3\n'
+    printf 'db_schema=4\n'
 } > "$ENV_FILE"
 cp "$ENV_FILE" "$SUMMARY"
 
@@ -582,24 +586,6 @@ run_step 05-build-delta-chunks \
     "$OUT_DIR/utxo_chunks_nodust.bin" \
     "$OUT_DIR/utxo_chunks_index_nodust.bin"
 
-run_step 06-build-index-cuckoo \
-    "$BIN" build-index-cuckoo \
-    "$OUT_DIR/utxo_chunks_index_nodust.bin" \
-    "$OUT_DIR/batch_pir_cuckoo.bin" \
-    --anchor "$OUT_DIR/delta_anchor.bin"
-
-run_step 07-build-chunk-cuckoo \
-    "$BIN" build-chunk-cuckoo \
-    "$OUT_DIR/utxo_chunks_nodust.bin" \
-    "$OUT_DIR/chunk_pir_cuckoo.bin" \
-    --anchor "$OUT_DIR/delta_anchor.bin"
-
-run_step 08-build-bucket-merkle \
-    "$BIN" build-bucket-merkle \
-    "$OUT_DIR/batch_pir_cuckoo.bin" \
-    "$OUT_DIR/chunk_pir_cuckoo.bin" \
-    "$OUT_DIR"
-
 run_step 09-build-delta-onion-pack \
     "$BIN" build-delta-onion-pack "$OUT_DIR/delta_grouped.bin" "$OUT_DIR" "$ONION_ENTRY_SIZE"
 
@@ -627,11 +613,6 @@ run_step 12-build-onion-merkle \
     "$OUT_DIR" \
     "$ONION_ENTRY_SIZE"
 
-index_bins=$(kv "$LOG_DIR/06-build-index-cuckoo.out" "bins_per_table")
-chunk_bins=$(kv "$LOG_DIR/07-build-chunk-cuckoo.out" "bins_per_table")
-[[ -n "$index_bins" ]] || fail "could not parse index bins from 06-build-index-cuckoo.out"
-[[ -n "$chunk_bins" ]] || fail "could not parse chunk bins from 07-build-chunk-cuckoo.out"
-
 stage_server_db "$OUT_DIR" "$SERVER_DB_DIR"
 stage_direct_oram_inputs "$OUT_DIR" "$SERVER_DB_DIR"
 printf 'server_db_dir=%s\n' "$SERVER_DB_DIR" | tee -a "$SUMMARY"
@@ -640,14 +621,12 @@ printf 'server_db_manifest_sha256=%s\n' "$(hash_one "$SERVER_DB_DIR/MANIFEST.tom
 printf 'direct_oram_inputs=%s\n' "$OUT_DIR/oram-direct-inputs" | tee -a "$SUMMARY"
 
 run_step 13-build-delta-root-bundle-payload \
-    "$BIN" build-delta-root-bundle-payload-v3 \
+    "$BIN" build-delta-root-bundle-payload-v4 \
     "$OUT_DIR" \
     "$NETWORK_MAGIC" \
     "$OUT_DIR/delta_anchor.bin" \
     "$FROM_EXPECTED_MUHASH" \
     "$TO_EXPECTED_MUHASH" \
-    "$index_bins" \
-    "$chunk_bins" \
     "$ONION_ENTRY_SIZE" \
     "$ISSUED_AT" \
     "$OUT_DIR/root-bundle-payload.bin"
@@ -716,7 +695,7 @@ diff_manifest_if_requested \
 
 if is_truthy "$WRITE_BUILD_EVIDENCE"; then
     run_step 17-write-build-evidence \
-        "$BIN" write-delta-build-evidence-v3 \
+        "$BIN" write-delta-build-evidence-v4 \
         "$OUT_DIR" \
         "$TO_SNAPSHOT" \
         "$CORE_VERSION" \
@@ -740,7 +719,6 @@ if is_truthy "$WRITE_BUILD_EVIDENCE"; then
     fi
 fi
 
-bucket_root=$(kv "$LOG_DIR/08-build-bucket-merkle.out" "super_root")
 onion_root=$(kv "$LOG_DIR/12-build-onion-merkle.out" "super_root")
 payload_sha256=$(kv "$LOG_DIR/13-build-delta-root-bundle-payload.out" "payload_sha256")
 evidence_file_sha256=
@@ -761,15 +739,12 @@ fi
 {
     printf 'status=ok\n'
     printf 'out_dir=%s\n' "$OUT_DIR"
-    printf 'db_schema=3\n'
+    printf 'db_schema=4\n'
     printf 'roots_only=%s\n' "$ROOTS_ONLY"
     printf 'from_muhash=%s\n' "$FROM_EXPECTED_MUHASH"
     printf 'to_muhash=%s\n' "$TO_EXPECTED_MUHASH"
     printf 'from_anchor_height=%s\n' "$FROM_ANCHOR_HEIGHT"
     printf 'to_anchor_height=%s\n' "$TO_ANCHOR_HEIGHT"
-    printf 'index_bins_per_table=%s\n' "$index_bins"
-    printf 'chunk_bins_per_table=%s\n' "$chunk_bins"
-    printf 'bucket_super_root=%s\n' "$bucket_root"
     printf 'onion_super_root=%s\n' "$onion_root"
     printf 'payload_sha256=%s\n' "$payload_sha256"
     if [[ -n "$evidence_digest" ]]; then

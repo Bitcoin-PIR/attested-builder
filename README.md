@@ -16,39 +16,36 @@ Nitro, client strict mode). It is not the current contract.
 
 ## What one production run covers
 
-A production generation is one native full build of the DB V3 format
-(see [DB V3](#db-v3)), attested by BuildEvidence version 3:
+A production generation is one native full build of the DB V4 format
+(see [DB V4](#db-v4)), attested by BuildEvidence version 4:
 
 | Mode | Script | Input |
 | --- | --- | --- |
 | Snapshot | `scripts/build-snapshot-database.sh` | one Core `dumptxoutset` v2 file + `gettxoutsetinfo muhash` |
 | Delta | `scripts/build-delta-database.sh` | two snapshot files + both MuHashes; set-diff is inside this process |
 
-The measured UKI only accepts `MODE=native-full-build-v3-snapshot`. It
-runs the snapshot script with `DB_SCHEMA=3`, `ROOTS_ONLY=0`,
-`STAGE_SERVER_DB=1` and `BUILD_EVIDENCE_VERSION=3`, and publishes
-`latest/` only after `verify-build-evidence` reports evidence version 3,
+The measured UKI runs the snapshot script with `DB_SCHEMA=4`, `ROOTS_ONLY=0`,
+`STAGE_SERVER_DB=1` and `BUILD_EVIDENCE_VERSION=4`, and publishes `latest/`
+only after `verify-build-evidence` reports evidence version 4,
 `evidence_mode=full_build` and no predecessor hashes.
 
 From those inputs the same run emits every serving backend's bytes:
 
 | Backend | Artifacts | Bound in evidence |
 | --- | --- | --- |
-| DPF-PIR | `batch_pir_cuckoo.bin`, `chunk_pir_cuckoo.bin`, bucket Merkle | `bucket_super_root` |
-| HarmonyPIR queries | same INDEX/CHUNK + bucket Merkle as DPF | same `bucket_super_root` |
 | OnionPIR | raw tables: packed entries and INDEX bins with their in-bin Merkle paths, cuckoo, tree-tops (see [OnionPIR tables](#onionpir-tables)) | `onion_super_root` + the Onion query dimensions |
 | Direct ORAM | `oram-direct-inputs/utxo_chunks_{index,}_nodust.bin` and `[direct_oram]` in `server-db/MANIFEST.toml` | server-db manifest hash |
 
 Plus the trust sidecars the BitcoinPIR runtime serves verbatim:
 
 - `server-db/` (server-loadable tree + `MANIFEST.toml`)
-- `root-bundle-payload.bin` (`BuildParamsV3` params hash over the
+- `root-bundle-payload.bin` (`BuildParamsV4` params hash over the
   scanner-verified Onion layout)
 - `build-evidence.bin` / `build-evidence.report-data`
 - `build-evidence.sev-snp-report.bin` when `EMIT_SEV_SNP_QUOTE=1`
 - `database.manifest.sha256`, `all-artifacts.manifest.sha256`
 
-There is no separate “DPF builder” or “Onion builder”. A collection
+There is no separate “ORAM builder” or “Onion builder”. A collection
 assembled after the fact is not a production candidate.
 
 ## What this repo does not cover
@@ -67,8 +64,8 @@ These are out of scope here, not unfinished backends:
 | Multi-builder diversity | not implemented |
 | Development databases | BitcoinPIR `scripts/build_full.sh` / `tools/db-builder` — must not produce a production rotation |
 
-There is one build contract: a full DB V3 build with BuildEvidence
-version 3. `ROOTS_ONLY=1`, other `BUILD_EVIDENCE_VERSION` values and other
+There is one build contract: a full DB V4 build with BuildEvidence
+version 4. `ROOTS_ONLY=1`, other `BUILD_EVIDENCE_VERSION` values and other
 `DB_SCHEMA` values are refused, and no command re-attests an existing
 build.
 
@@ -85,17 +82,11 @@ BitcoinPIR does not treat this repo as the live pin catalog.
 | Onion layout + roots | `PRODUCTION_ONION_DB_PROOF_V2_PINS` | browser / WASM; local `db-proof verify` |
 | ORAM + producer identity | `PRODUCTION_ORAM_DB_PROOF_V2_PINS` + `verification/locks/generated-proofs.json` | same local path; not `verify-live` |
 | Builder SNP report | `web/public/proofs/oram-source/` | `pir-attested-builder verify-build-evidence` |
-| DPF / Harmony roots | the same evidence's `bucket_super_root` | bound in this run's evidence; BitcoinPIR still *transports* them on the v1 opcode |
 
 The `V2` in those pin names is BitcoinPIR's DB-proof packaging version,
 not a DB schema. `proof_dir` vs `proof_v2_dir` is a BitcoinPIR packaging
 split, not a second producer. The production UKI emits one sidecar set,
-with BuildEvidence version 3. Live DPF and Harmony clients still fetch
-`REQ_GET_DB_PROOF` and pin `PRODUCTION_DB_PROOF_PINS` (no
-`proofVersion`); that table names the retained mixed-provenance v1
-sidecars. A new height therefore has attested DPF/Harmony *bytes* in its
-BuildEvidence, but no UKI-produced v1 sidecar for that opcode. Do not invent a second producer to close
-that packaging gap, and do not pair a `server-db` from one run with
+with BuildEvidence version 4. Do not pair a `server-db` from one run with
 evidence from another.
 
 ## Layout
@@ -139,32 +130,6 @@ equal-height entries are preserved, so `PARTITIONS` remains a layout parameter,
 not a memory-tuning knob. Sorting uses 89 bytes per non-dust UTXO on disk; a
 merge can temporarily hold two copies. Scratch lives beside the output and is
 removed when the operation returns.
-
-### DPF cuckoo resources
-
-`build-index-cuckoo` and `build-chunk-cuckoo` spool each input record into its
-three existing groups, preserving input order. They then load and build one
-group at a time rather than retaining the entire input, all group mappings,
-and all tables. Hashing, insertion/kick order, anchor headers, and global
-bin-count retries are unchanged. A retry rewrites every group at the new
-common size. RAM scales with the largest group, not a fixed byte limit.
-
-Spooling uses 111 bytes per 37-byte index record or 132 bytes per input
-chunk, additional to inputs and outputs: three copies of each record. At
-height 948454 the chunk spool was 9.96 GiB; the index spool, measured at
-3.76 GiB with 25-byte records of an earlier format, is about 5.6 GiB with
-37-byte records (computed, not measured). These stages run separately, so
-the two scratch sizes are not added together. Scratch uses the shared `<output>.tmp-<pid>.sort/` cleanup mechanism
-and is removed on normal success/error. A forced termination can leave it.
-
-Local macOS release comparisons on the retained 948454 inputs (25-byte
-index records of an earlier format) and snapshot anchor reduced index peak
-RSS from 3.70 GiB to 101.5 MiB (45.2 to 34.5 seconds) and chunk peak RSS
-from 5.33 GiB to 177.6 MiB (50.9 to 60.2 seconds). Both final files and
-reports matched the full-memory implementation. Tests cover the spooled
-tables against full-memory constructions, snapshot and delta headers,
-empty inputs, global retry after earlier groups were written, and scratch
-cleanup.
 
 ### OnionPIR tables
 
@@ -238,7 +203,7 @@ python3 scripts/rebuild-snapshot-intermediates.py OUT REBUILT --kind all
 The rebuild tool also accepts `--kind flat` or `--kind onion-index`, plus
 `--snapshot PATH` for a moved snapshot and `--builder PATH` for the matching
 builder binary (default: this checkout's release binary). It requires a
-`build.env` recording `db_schema=3`, checks all requested lengths/hashes
+`build.env` recording `db_schema=4`, checks all requested lengths/hashes
 before publishing, and publishes each file with its `.schema` marker.
 Rebuilding the Onion index also produces flat UTXOs and packed entries and
 uses the packing sorter's scratch space. At height 948454 that
@@ -249,7 +214,7 @@ measured). The tool's temporary products are cleaned on normal
 return/error.
 
 The lifecycle integration test runs the real regtest pipeline both ways,
-verifies v3 evidence, compares payload and serving bytes, checks failed-stage
+verifies v4 evidence, compares payload and serving bytes, checks failed-stage
 retention, and regenerates the pruned files:
 
 ```bash
@@ -257,11 +222,11 @@ cargo build --locked --release -p pir-attested-builder
 python3 scripts/test-snapshot-intermediates.py -v
 ```
 
-## DB V3
+## DB V4
 
-The builder builds the DB V3 format of BitcoinPIR `docs/DB_V3_DESIGN.md`,
-as a snapshot or as a delta. It is the only format: `DB_SCHEMA` may be unset
-or `3`, and any other value is refused.
+The builder builds the OnionPIR-only DB V4 format, as a snapshot or as a
+delta. It is the only format: `DB_SCHEMA` may be unset or `4`, and any other
+value is refused.
 
 ```bash
 # With the usual SNAPSHOT / EXPECTED_MUHASH / NETWORK_MAGIC / ANCHOR_HEIGHT:
@@ -272,33 +237,32 @@ scripts/build-delta-database.sh
 scripts/local-regtest-e2e.sh
 ```
 
-| | DB V3 |
+| | DB V4 |
 | --- | --- |
 | Script key | `SHA-256(scriptPubKey)`, 32 bytes |
 | Flat UTXO record | 80 bytes |
 | Grouped delta | 32-byte key per script |
 | INDEX record / Onion INDEX record | 37 / 39 bytes |
 | INDEX slot tag | first 8 bytes of a keyed SHA-256 (`BitcoinPIR/tag/v3`) |
-| Table header magic | base magic XOR `0x3_0000_0000` (snapshot), `0x4_0000_0000` (delta) |
+| Table header magic | base magic XOR `0x5_0000_0000` (snapshot), `0x6_0000_0000` (delta) |
 | Cuckoo seeds | `seed/v2` domain of the chain or delta anchor; an anchor is required |
 | Onion Merkle | 8 sibling hashes in the last 256 bytes of every bin, tree-tops |
 | `[direct_oram]` in `server-db/MANIFEST.toml` | version 2, `script_hash_len = 32` |
-| Root payload / evidence | `BuildParamsV3`, BuildEvidence v3 |
+| Root payload / evidence | `BuildParamsV4`, BuildEvidence v4 |
 
 A build, snapshot or delta, is a native full build: `ROOTS_ONLY=1` and
-`BUILD_EVIDENCE_VERSION` other than `3` are refused, and `build.env` records
-`db_schema=3`.
+`BUILD_EVIDENCE_VERSION` other than `4` are refused, and `build.env` records
+`db_schema=4`.
 
-Every stage builds DB V3. The stages from `materialize-utxo-set` to
-`build-bucket-merkle` (and `build-grouped-delta`, `build-delta-chunks`,
-`build-delta-onion-pack`) accept `--schema-v3` and ignore it, so callers
-that pass it keep working; other subcommands refuse it. The payload and the
-evidence are written by `build-root-bundle-payload-v3` and
-`write-build-evidence-v3`, or `build-delta-root-bundle-payload-v3` and
-`write-delta-build-evidence-v3`. A stage refuses an input that a DB V3
-stage did not write:
+Every stage builds DB V4. The stages from `materialize-utxo-set` to
+`build-onion-merkle` (and `build-grouped-delta`, `build-delta-chunks`,
+`build-delta-onion-pack`) accept `--schema-v4` and ignore it; other
+subcommands refuse it. The payload and the evidence are written by
+`build-root-bundle-payload-v4` and `write-build-evidence-v4`, or
+`build-delta-root-bundle-payload-v4` and `write-delta-build-evidence-v4`. A
+stage refuses an input that a DB V4 stage did not write:
 
-- A record file is installed with a `<file>.schema` marker (`3\n`) beside
+- A record file is installed with a `<file>.schema` marker (`4\n`) beside
   it: `utxo_set.bin` (`from_utxo_set.bin` and `to_utxo_set.bin` in a
   delta), `delta_grouped.bin`, `utxo_chunks_index_nodust.bin`,
   `onion_index.bin`. A stage refuses an unmarked input. Chunks and packed
@@ -306,16 +270,17 @@ stage did not write:
   header magic.
 - The marker of the Direct ORAM INDEX is staged with it in
   `oram-direct-inputs/`.
-- The `-v3` payload and evidence commands scan the final Onion tables and
-  refuse a directory that is not a DB V3 build.
+- The `-v4` payload and evidence commands scan the final Onion tables and
+  refuse a directory that is not a DB V4 build.
 
 `build-onion-merkle` writes the Merkle paths into `onion_index_bins.bin`
 and `onion_packed_entries.bin` in place. It first requires every path area
 to be zero, so it runs once per build, and the two files have their final
 bytes only after it. The wrapper therefore hashes, links and stages them
 after step 09 only (step 12 of a delta). `server-db/` holds no
-`onion_*_bin_hashes.bin` and no `merkle_onion_sib_rows_*.bin`, the files
-of the DB V2 Onion Merkle; staging refuses them.
+`batch_pir_cuckoo.bin`, `chunk_pir_cuckoo.bin`, `merkle_bucket_*`,
+`onion_*_bin_hashes.bin`, or `merkle_onion_sib_rows_*.bin`; staging refuses
+them.
 
 ### Agreement with the BitcoinPIR reference
 

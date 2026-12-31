@@ -73,11 +73,6 @@ fn known_pipeline_output_filenames() -> &'static [&'static str] {
         dbpipeline::DELTA_INDEX_FILENAME,
         dbpipeline::TOP100_FILENAME,
         dbpipeline::WHALES_FILENAME,
-        dbpipeline::INDEX_CUCKOO_FILENAME,
-        dbpipeline::CHUNK_CUCKOO_FILENAME,
-        dbpipeline::MERKLE_BUCKET_TREE_TOPS_FILENAME,
-        dbpipeline::MERKLE_BUCKET_ROOTS_FILENAME,
-        dbpipeline::MERKLE_BUCKET_ROOT_FILENAME,
         dbpipeline::ONION_PACKED_ENTRIES_FILENAME,
         dbpipeline::ONION_INDEX_FILENAME,
         dbpipeline::ONION_CHUNK_CUCKOO_FILENAME,
@@ -112,41 +107,6 @@ fn add_super_root_if_present(
     Ok(true)
 }
 
-/// Check the DPF/HarmonyPIR tables of a DB V3 build against the Onion
-/// layout the scanner verified: DB V3 tables, the bin counts
-/// the payload names, and the anchor and seeds of the Onion tables. The
-/// bucket Merkle root is over these two files.
-pub(crate) fn verify_dpf_tables(
-    out_dir: &Path,
-    index_bins_per_table: u32,
-    chunk_bins_per_table: u32,
-    layout: &dbpipeline::OnionLayout,
-) -> Result<(), String> {
-    let tables = dbpipeline::inspect_dpf_tables(
-        out_dir.join(dbpipeline::INDEX_CUCKOO_FILENAME),
-        out_dir.join(dbpipeline::CHUNK_CUCKOO_FILENAME),
-    )
-    .map_err(|e| format!("final DPF table check failed: {e}"))?;
-    if tables.index_bins_per_table != index_bins_per_table
-        || tables.chunk_bins_per_table != chunk_bins_per_table
-    {
-        return Err(format!(
-            "DPF table bins ({}, {}) disagree with the build's ({index_bins_per_table}, {chunk_bins_per_table})",
-            tables.index_bins_per_table, tables.chunk_bins_per_table
-        ));
-    }
-    if tables.anchor_bytes != layout.anchor_bytes {
-        return Err("DPF tables and Onion tables carry different anchors".into());
-    }
-    if tables.index_master_seed != layout.index_master_seed
-        || tables.index_tag_seed != layout.index_tag_seed
-        || tables.chunk_master_seed != layout.chunk_master_seed
-    {
-        return Err("DPF tables and Onion tables carry different seeds".into());
-    }
-    Ok(())
-}
-
 fn collect_payload_roots(out_dir: &Path) -> Result<Vec<rootbundle::NamedRoot>, String> {
     if !out_dir.is_dir() {
         return Err(format!(
@@ -156,27 +116,14 @@ fn collect_payload_roots(out_dir: &Path) -> Result<Vec<rootbundle::NamedRoot>, S
     }
 
     let mut roots = Vec::new();
-    let mut super_roots = 0usize;
-    if add_super_root_if_present(
-        &mut roots,
-        out_dir,
-        dbpipeline::MERKLE_BUCKET_ROOT_FILENAME,
-        "merkle/bucket/super_root",
-    )? {
-        super_roots += 1;
-    }
-    if add_super_root_if_present(
+    if !add_super_root_if_present(
         &mut roots,
         out_dir,
         dbpipeline::ONION_MERKLE_ROOT_FILENAME,
         "merkle/onion/super_root",
     )? {
-        super_roots += 1;
-    }
-    if super_roots == 0 {
         return Err(format!(
-            "missing {} or {} in {}",
-            dbpipeline::MERKLE_BUCKET_ROOT_FILENAME,
+            "missing {} in {}",
             dbpipeline::ONION_MERKLE_ROOT_FILENAME,
             out_dir.display()
         ));
@@ -256,17 +203,15 @@ fn write_payload_file(
     Ok((bytes.len(), sha256))
 }
 
-/// Build a snapshot root payload of a DB V3 database: the DB V3 build-params
+/// Build a snapshot root payload of a DB V4 database: the DB V4 build-params
 /// hash over the scanner-verified in-bin Onion Merkle layout. The Onion file
 /// hashes it names are those of the bins with their Merkle paths written.
 #[allow(clippy::too_many_arguments)]
-pub fn build_root_bundle_payload_v3(
+pub fn build_root_bundle_payload_v4(
     out_dir: &str,
     network_magic_hex: &str,
     chain_anchor_path: &str,
     muhash_display_hex: &str,
-    index_bins_per_table: &str,
-    chunk_bins_per_table: &str,
     onion_entry_size: &str,
     issued_at: &str,
     out_payload: &str,
@@ -276,15 +221,13 @@ pub fn build_root_bundle_payload_v3(
         network_magic_hex,
         chain_anchor_path,
         muhash_display_hex,
-        index_bins_per_table,
-        chunk_bins_per_table,
         onion_entry_size,
         issued_at,
         out_payload,
     )
 }
 
-/// Scan the final Onion tables of a DB V3 full build.
+/// Scan the final Onion tables of a DB V4 full build.
 pub(crate) fn inspect_full_build_onion_layout(
     out_dir: &Path,
 ) -> Result<dbpipeline::OnionLayout, String> {
@@ -293,17 +236,11 @@ pub(crate) fn inspect_full_build_onion_layout(
 }
 
 /// Version of the build-params encoding a payload carries.
-pub(crate) const PARAMS_VERSION: u16 = 3;
+pub(crate) const PARAMS_VERSION: u16 = 4;
 
-/// Canonical DB V3 build-params hash of a full build.
-pub(crate) fn params_hash(
-    index_bins_per_table: u32,
-    chunk_bins_per_table: u32,
-    layout: &dbpipeline::OnionLayout,
-) -> [u8; 32] {
-    rootbundle::BuildParamsV3::current(
-        index_bins_per_table,
-        chunk_bins_per_table,
+/// Canonical DB V4 build-params hash of a full build.
+pub(crate) fn params_hash(layout: &dbpipeline::OnionLayout) -> [u8; 32] {
+    rootbundle::BuildParamsV4::current(
         layout.entry_size,
         layout.total_packed_entries,
         layout.index_bins_per_table,
@@ -318,8 +255,6 @@ fn build_snapshot_root_bundle_payload(
     network_magic_hex: &str,
     chain_anchor_path: &str,
     muhash_display_hex: &str,
-    index_bins_per_table: &str,
-    chunk_bins_per_table: &str,
     onion_entry_size: &str,
     issued_at: &str,
     out_payload: &str,
@@ -328,8 +263,6 @@ fn build_snapshot_root_bundle_payload(
         let network_magic = parse_hex_array::<4>(network_magic_hex, "network-magic-hex")?;
         let chain_anchor = rootbundle::ChainAnchor::load(chain_anchor_path)
             .map_err(|e| format!("failed to read chain anchor {chain_anchor_path}: {e}"))?;
-        let index_bins_per_table = parse_u32_arg(index_bins_per_table, "index-bins-per-table")?;
-        let chunk_bins_per_table = parse_u32_arg(chunk_bins_per_table, "chunk-bins-per-table")?;
         let onion_entry_size = parse_u32_arg(onion_entry_size, "onion-entry-size")?;
         let issued_at = parse_i64_arg(issued_at, "issued-at-unix")?;
         let out_dir = Path::new(out_dir);
@@ -340,7 +273,6 @@ fn build_snapshot_root_bundle_payload(
                 layout.entry_size
             ));
         }
-        verify_dpf_tables(out_dir, index_bins_per_table, chunk_bins_per_table, &layout)?;
         let payload = root_bundle_payload_from_dir(
             out_dir,
             network_magic,
@@ -351,7 +283,7 @@ fn build_snapshot_root_bundle_payload(
             },
             chain_anchor,
             muhash_display_hex,
-            params_hash(index_bins_per_table, chunk_bins_per_table, &layout),
+            params_hash(&layout),
             issued_at,
             Vec::new(),
         )?;
@@ -389,17 +321,15 @@ fn build_snapshot_root_bundle_payload(
     }
 }
 
-/// Build a delta root payload of a DB V3 database; see
-/// [`build_root_bundle_payload_v3`].
+/// Build a delta root payload of a DB V4 database; see
+/// [`build_root_bundle_payload_v4`].
 #[allow(clippy::too_many_arguments)]
-pub fn build_delta_root_bundle_payload_v3(
+pub fn build_delta_root_bundle_payload_v4(
     out_dir: &str,
     network_magic_hex: &str,
     delta_anchor_path: &str,
     from_muhash_display_hex: &str,
     to_muhash_display_hex: &str,
-    index_bins_per_table: &str,
-    chunk_bins_per_table: &str,
     onion_entry_size: &str,
     issued_at: &str,
     out_payload: &str,
@@ -410,8 +340,6 @@ pub fn build_delta_root_bundle_payload_v3(
         delta_anchor_path,
         from_muhash_display_hex,
         to_muhash_display_hex,
-        index_bins_per_table,
-        chunk_bins_per_table,
         onion_entry_size,
         issued_at,
         out_payload,
@@ -425,8 +353,6 @@ fn build_delta_root_bundle_payload(
     delta_anchor_path: &str,
     from_muhash_display_hex: &str,
     to_muhash_display_hex: &str,
-    index_bins_per_table: &str,
-    chunk_bins_per_table: &str,
     onion_entry_size: &str,
     issued_at: &str,
     out_payload: &str,
@@ -435,8 +361,6 @@ fn build_delta_root_bundle_payload(
         let network_magic = parse_hex_array::<4>(network_magic_hex, "network-magic-hex")?;
         let delta_anchor = rootbundle::DeltaAnchor::load(delta_anchor_path)
             .map_err(|e| format!("failed to read delta anchor {delta_anchor_path}: {e}"))?;
-        let index_bins_per_table = parse_u32_arg(index_bins_per_table, "index-bins-per-table")?;
-        let chunk_bins_per_table = parse_u32_arg(chunk_bins_per_table, "chunk-bins-per-table")?;
         let onion_entry_size = parse_u32_arg(onion_entry_size, "onion-entry-size")?;
         let issued_at = parse_i64_arg(issued_at, "issued-at-unix")?;
         let out_dir = Path::new(out_dir);
@@ -447,7 +371,6 @@ fn build_delta_root_bundle_payload(
                 layout.entry_size
             ));
         }
-        verify_dpf_tables(out_dir, index_bins_per_table, chunk_bins_per_table, &layout)?;
         let from_muhash = parse_muhash_display_hex(from_muhash_display_hex)?;
         let payload = root_bundle_payload_from_dir(
             out_dir,
@@ -456,7 +379,7 @@ fn build_delta_root_bundle_payload(
             delta_anchor.from,
             delta_anchor.to,
             to_muhash_display_hex,
-            params_hash(index_bins_per_table, chunk_bins_per_table, &layout),
+            params_hash(&layout),
             issued_at,
             vec![rootbundle::NamedRoot {
                 label: "input/from-utxo-muhash".to_owned(),
@@ -527,13 +450,7 @@ mod tests {
         let dir = unique_temp_dir("root-bundle-payload");
         let chain_anchor = dir.join("chain_anchor.bin");
         let out_payload = dir.join("root_bundle_payload.bin");
-        let bucket_root = [0x22u8; 32];
         let onion_root = [0x33u8; 32];
-        fs::write(
-            dir.join(dbpipeline::MERKLE_BUCKET_ROOT_FILENAME),
-            bucket_root,
-        )
-        .unwrap();
         fs::write(dir.join(dbpipeline::ONION_MERKLE_ROOT_FILENAME), onion_root).unwrap();
         fs::write(
             dir.join(dbpipeline::ONION_INDEX_META_FILENAME),
@@ -572,7 +489,7 @@ mod tests {
         assert_eq!(payload.network_magic, [0xfa, 0xbf, 0xb5, 0xda]);
         assert_eq!(payload.utxo_muhash[0], 0x1f);
         assert_eq!(payload.utxo_muhash[31], 0x00);
-        assert_eq!(payload.root("merkle/bucket/super_root"), Some(&bucket_root));
+        assert_eq!(payload.root("merkle/bucket/super_root"), None);
         assert_eq!(payload.root("merkle/onion/super_root"), Some(&onion_root));
         assert_eq!(
             payload.root("file-sha256/onion_index_meta.bin"),
@@ -602,24 +519,24 @@ mod tests {
         }
     }
 
-    /// The payload carries the DB V3 params hash: the golden vector
+    /// The payload carries the DB V4 params hash: the golden vector
     /// `rootbundle` shares with BitcoinPIR's `pir-db-attest` and web
     /// verifier.
     #[test]
-    fn params_hash_is_the_db_v3_one() {
-        assert_eq!(PARAMS_VERSION, 3);
+    fn params_hash_is_the_db_v4_one() {
+        assert_eq!(PARAMS_VERSION, 4);
         assert_eq!(
-            hex::encode(params_hash(565_684, 1_064_454, &sample_layout())),
-            "9d7955eaad3a85531529665e8101c4839ca3c93eb0627029211a94de8ea8b301"
+            hex::encode(params_hash(&sample_layout())),
+            "f75c99e261faa3b7939d7efac822ae17494c44e8b83d61fc719772124001fa2c"
         );
     }
 
     #[test]
-    fn build_root_bundle_payload_requires_a_super_root() {
+    fn build_root_bundle_payload_requires_onion_super_root() {
         let dir = unique_temp_dir("root-bundle-no-root");
         fs::write(dir.join(dbpipeline::ONION_INDEX_META_FILENAME), [1u8]).unwrap();
         let err = collect_payload_roots(&dir).expect_err("missing super root should fail");
-        assert!(err.contains(dbpipeline::MERKLE_BUCKET_ROOT_FILENAME));
+        assert!(err.contains(dbpipeline::ONION_MERKLE_ROOT_FILENAME));
         fs::remove_dir_all(dir).unwrap();
     }
 }

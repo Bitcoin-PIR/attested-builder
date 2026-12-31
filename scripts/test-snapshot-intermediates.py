@@ -53,11 +53,11 @@ if command == "build-onion-data-cuckoo":
 if command == "build-onion-merkle":
     assert not (out / "server-db").exists()
     assert not (out / "oram-direct-inputs").exists()
-if command == "build-root-bundle-payload-v3":
+if command == "build-root-bundle-payload-v4":
     assert (out / "onion_index.bin").exists()
     assert (out / "onion_index.bin.schema").exists()
     assert (out / "server-db" / "onion_packed_entries.bin").exists()
-if command == "write-build-evidence-v3":
+if command == "write-build-evidence-v4":
     assert (out / "onion_index.bin").exists() != prune
     assert (out / "onion_index.bin.schema").exists() != prune
     assert (out / "onion_packed_entries.bin").exists()
@@ -89,12 +89,12 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
             "OUT_DIR": str(out), "SERVER_DB_DIR": str(out / "server-db"),
             "SKIP_CARGO_BUILD": "1", "BIN": str(self.wrapper),
             "PRUNE_INTERMEDIATES": str(int(prune)),
-            "WRITE_RECEIPT": "0", "WRITE_BUILD_EVIDENCE": "1", "BUILD_EVIDENCE_VERSION": "3",
+            "WRITE_RECEIPT": "0", "WRITE_BUILD_EVIDENCE": "1", "BUILD_EVIDENCE_VERSION": "4",
             "ROOTS_ONLY": "0", "STAGE_SERVER_DB": "1", "ONION_ENTRY_SIZE": "7680",
             "PARTITIONS": "4", "ISSUED_AT": "0",
             "TEE_PLATFORM": "none", "TEE_IMAGE_MEASUREMENT": "none", "EMIT_SEV_SNP_QUOTE": "0",
             "BUILDER_GIT_COMMIT": "local-lifecycle-test", "FAIL_COMMAND": fail,
-            "DB_SCHEMA": "3",
+            "DB_SCHEMA": "4",
         })
         env.pop("RUN_ONION_FFI", None)
         env.update(extra_env or {})
@@ -126,7 +126,7 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
             name, size, sha, after = line.split("\t")
             self.assertFalse((pruned / name).exists())
             self.assertFalse((pruned / f"{name}.schema").exists())
-            self.assertEqual((keep / f"{name}.schema").read_bytes(), b"3\n")
+            self.assertEqual((keep / f"{name}.schema").read_bytes(), b"4\n")
             self.assertEqual((keep / name).stat().st_size, int(size))
             self.assertEqual(digest(keep / name), sha)
             ledger[name] = after
@@ -153,7 +153,7 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
                           "--all-artifacts-manifest", pruned / "all-artifacts.manifest.sha256",
                           "--server-db-manifest", pruned / "server-db/MANIFEST.toml",
                           "--expected-muhash", MUHASH, "--expected-anchor-height", "111"], "verify")
-        self.assertIn("evidence_version=3", (self.work / "verify.log").read_text())
+        self.assertIn("evidence_version=4", (self.work / "verify.log").read_text())
         restore = self.work / "restore"
         rebuild = REPO / "scripts/rebuild-snapshot-intermediates.py"
         self.run_command([sys.executable, rebuild, pruned, restore, "--builder", BUILDER], "rebuild")
@@ -161,17 +161,17 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
                          {*PRUNED, *(f"{name}.schema" for name in PRUNED), "rebuild-report.json"})
         for name in PRUNED:
             self.assertEqual((keep / name).read_bytes(), (restore / name).read_bytes())
-            self.assertEqual((restore / f"{name}.schema").read_bytes(), b"3\n")
+            self.assertEqual((restore / f"{name}.schema").read_bytes(), b"4\n")
             self.assertFalse((pruned / name).exists())
         # An existing destination is refused and left as it is.
         self.run_command([sys.executable, rebuild, pruned, restore, "--builder", BUILDER], "refuse-existing", success=False)
         self.assertEqual((keep / "utxo_set.bin").read_bytes(), (restore / "utxo_set.bin").read_bytes())
 
-        # A build.env that records no DB V3 build is refused.
+        # A build.env that records no DB V4 build is refused.
         unmarked = self.work / "ledger-without-schema"
         unmarked.mkdir()
         (unmarked / "build.env").write_text("".join(
-            line + "\n" for line in (pruned / "build.env").read_text().splitlines() if line != "db_schema=3"))
+            line + "\n" for line in (pruned / "build.env").read_text().splitlines() if line != "db_schema=4"))
         shutil.copyfile(pruned / "pruned-intermediates.tsv", unmarked / "pruned-intermediates.tsv")
         rejected = self.work / "rejected-schema"
         self.run_command([sys.executable, rebuild, unmarked, rejected, "--builder", BUILDER, "--kind", "flat"],
@@ -193,7 +193,7 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
         self.assertFalse((failed / "root-bundle-payload.bin").exists())
         self.assertFalse((failed / "build-evidence.bin").exists())
         self.assertFalse((failed / "merkle_onion_root.bin").exists())
-        failed_payload = self.build("failed-payload", True, "build-root-bundle-payload-v3")
+        failed_payload = self.build("failed-payload", True, "build-root-bundle-payload-v4")
         self.assertFalse((failed_payload / "utxo_set.bin").exists())
         self.assertTrue((failed_payload / "onion_index.bin").is_file())
         self.assertTrue((failed_payload / "onion_index.bin.schema").is_file())
@@ -248,6 +248,16 @@ os.execv({str(BUILDER)!r}, [{str(BUILDER)!r}, *sys.argv[1:]])
         # A DB V2 Onion file present -> stage-server-db must fail closed.
         for name in V2_ONLY_ONION:
             (keep / name).write_bytes(b"v2")
+            self.run_command(
+                ["bash", REPO / "scripts/build-snapshot-database.sh", "stage-server-db", keep, self.work / f"staged-{name}"],
+                f"stage-refuse-{name}",
+                success=False,
+            )
+            (keep / name).unlink()
+        # A legacy DPF artifact present -> stage-server-db must fail closed.
+        for name in ("batch_pir_cuckoo.bin", "chunk_pir_cuckoo.bin", "merkle_bucket_root.bin",
+                     "merkle_bucket_roots.bin", "merkle_bucket_tree_tops.bin"):
+            (keep / name).write_bytes(b"dpf")
             self.run_command(
                 ["bash", REPO / "scripts/build-snapshot-database.sh", "stage-server-db", keep, self.work / f"staged-{name}"],
                 f"stage-refuse-{name}",

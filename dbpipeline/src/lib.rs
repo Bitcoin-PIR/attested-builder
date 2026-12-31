@@ -1,10 +1,10 @@
 //! Deterministic build-pipeline stages for attested BitcoinPIR roots.
 //!
-//! Every stage builds the DB V3 format: 32-byte `SHA-256(scriptPubKey)`
-//! script keys, keyed SHA-256 fingerprint tags, anchored cuckoo tables and
-//! the in-bin OnionPIR Merkle ([`build_onion_merkle_v3`]). Group write order
-//! is deterministic: script keys are sorted inside each partition before
-//! writing.
+//! Every stage builds the DB V4 format (OnionPIR-only): 32-byte
+//! `SHA-256(scriptPubKey)` script keys, keyed SHA-256 fingerprint tags,
+//! anchored OnionPIR cuckoo tables and the in-bin OnionPIR Merkle
+//! ([`build_onion_merkle_v3`]). Group write order is deterministic: script
+//! keys are sorted inside each partition before writing.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -16,8 +16,6 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-mod bucket_merkle;
-mod cuckoo;
 mod delta;
 mod external_sort;
 mod grouping;
@@ -30,7 +28,7 @@ pub use onion_v3::{
 use schema::{compute_tag_v3, cuckoo_hash_v3, derive_groups_3_v3, GROUP_SORT_RECORD_SIZE_V3};
 pub use schema::{
     record_schema_marker, refuse_stale_schema_marker, require_schema_marker, schema_marker_path,
-    ANCHOR_MAGIC_V3_DELTA_XOR, ANCHOR_MAGIC_V3_SNAPSHOT_XOR, FLAT_UTXO_ENTRY_SIZE_V3,
+    ANCHOR_MAGIC_V4_DELTA_XOR, ANCHOR_MAGIC_V4_SNAPSHOT_XOR, FLAT_UTXO_ENTRY_SIZE_V3,
     INDEX_RECORD_SIZE_V3, ONION_INDEX_RECORD_SIZE_V3, ONION_IN_BIN_MERKLE_LEVELS,
     ONION_MERKLE_PATH_BYTES, SCRIPT_HASH_SIZE_V3,
 };
@@ -45,40 +43,19 @@ pub const UTXO_CHUNKS_FILENAME: &str = "utxo_chunks_nodust.bin";
 pub const UTXO_CHUNKS_INDEX_FILENAME: &str = "utxo_chunks_index_nodust.bin";
 pub const TOP100_FILENAME: &str = "top100_addresses.bin";
 pub const WHALES_FILENAME: &str = "whale_addresses.txt";
-pub const INDEX_CUCKOO_FILENAME: &str = "batch_pir_cuckoo.bin";
-pub const CHUNK_CUCKOO_FILENAME: &str = "chunk_pir_cuckoo.bin";
 pub const DELTA_GROUPED_FILENAME: &str = "delta_grouped.bin";
 pub const DELTA_CHUNKS_FILENAME: &str = "delta_chunks.bin";
 pub const DELTA_INDEX_FILENAME: &str = "delta_index.bin";
 
 pub const INDEX_K: usize = 75;
 pub const INDEX_PBC_HASHES: usize = 3;
-pub const INDEX_SLOTS_PER_BIN: usize = 4;
-pub const INDEX_CUCKOO_HASHES: usize = 2;
-pub const INDEX_SLOT_SIZE: usize = 13;
-pub const INDEX_CUCKOO_HEADER_SIZE: usize = 40;
-/// Base of the INDEX cuckoo header magic; a table's magic is this value
-/// XOR [`ANCHOR_MAGIC_V3_SNAPSHOT_XOR`] or [`ANCHOR_MAGIC_V3_DELTA_XOR`].
-pub const INDEX_CUCKOO_MAGIC: u64 = 0xBA7C_C000_C000_0004;
 
 pub const CHUNK_K: usize = 80;
 pub const CHUNK_PBC_HASHES: usize = 3;
-pub const CHUNK_SLOTS_PER_BIN: usize = 3;
-pub const CHUNK_CUCKOO_HASHES: usize = 2;
-pub const CHUNK_SLOT_SIZE: usize = 4 + CHUNK_SIZE;
-pub const CHUNK_CUCKOO_HEADER_SIZE: usize = 32;
-/// Base of the CHUNK cuckoo header magic; see [`INDEX_CUCKOO_MAGIC`].
-pub const CHUNK_CUCKOO_MAGIC: u64 = 0xBA7C_C000_C000_0002;
 pub const CHAIN_ANCHOR_BYTES: usize = 36;
 pub const DELTA_ANCHOR_BYTES: usize = CHAIN_ANCHOR_BYTES * 2;
 
-pub const MERKLE_ARITY: usize = 8;
 pub const MERKLE_HASH_SIZE: usize = 32;
-pub const MERKLE_SIB_ROW_SIZE: usize = MERKLE_ARITY * MERKLE_HASH_SIZE;
-pub const MERKLE_TREE_TOP_THRESHOLD: usize = 1024;
-pub const MERKLE_BUCKET_TREE_TOPS_FILENAME: &str = "merkle_bucket_tree_tops.bin";
-pub const MERKLE_BUCKET_ROOTS_FILENAME: &str = "merkle_bucket_roots.bin";
-pub const MERKLE_BUCKET_ROOT_FILENAME: &str = "merkle_bucket_root.bin";
 
 pub const ONION_PACKED_ENTRIES_FILENAME: &str = "onion_packed_entries.bin";
 pub const ONION_INDEX_FILENAME: &str = "onion_index.bin";
@@ -90,18 +67,18 @@ pub const ONION_WHALE_FLAG: u8 = 0x40;
 pub const ONION_INDEX_SLOT_SIZE: usize = 8 + 4 + 2 + 1;
 pub const ONION_INDEX_CUCKOO_HASHES: usize = 2;
 pub const ONION_INDEX_META_HEADER_SIZE: usize = 44;
-/// Base of the Onion INDEX meta header magic; see [`INDEX_CUCKOO_MAGIC`].
+/// Base of the Onion INDEX meta header magic; a table's magic is this value
+/// XOR [`ANCHOR_MAGIC_V4_SNAPSHOT_XOR`] or [`ANCHOR_MAGIC_V4_DELTA_XOR`].
 pub const ONION_INDEX_META_MAGIC: u64 = 0xBA7C_0010_0000_0002;
 pub const ONION_DATA_CUCKOO_HASHES: usize = 6;
 pub const ONION_DATA_CUCKOO_HEADER_SIZE: usize = 36;
-/// Base of the Onion CHUNK cuckoo header magic; see [`INDEX_CUCKOO_MAGIC`].
+/// Base of the Onion CHUNK cuckoo header magic; see [`ONION_INDEX_META_MAGIC`].
 pub const ONION_DATA_CUCKOO_MAGIC: u64 = 0xBA7C_0010_0000_0001;
 pub const ONION_MERKLE_TREE_TOPS_FILENAME: &str = "merkle_onion_tree_tops.bin";
 pub const ONION_MERKLE_ROOTS_FILENAME: &str = "merkle_onion_roots.bin";
 pub const ONION_MERKLE_ROOT_FILENAME: &str = "merkle_onion_root.bin";
 
 const ZERO_PAD: [u8; CHUNK_SIZE] = [0u8; CHUNK_SIZE];
-const ZERO_HASH: Hash256 = [0u8; MERKLE_HASH_SIZE];
 const CUCKOO_LOAD_FACTOR: f64 = 0.95;
 const CUCKOO_MAX_KICKS: usize = 10_000;
 const EMPTY: u32 = u32::MAX;
@@ -184,12 +161,12 @@ pub enum PipelineError {
         bytes: u64,
         record_size: usize,
     },
-    /// An input that is not a DB V3 artifact.
+    /// An input that is not a DB V4 artifact.
     SchemaMismatch {
         path: PathBuf,
         reason: String,
     },
-    /// DB V3 seeds, tags and header magics derive from the chain anchor.
+    /// DB V4 seeds, tags and header magics derive from the chain anchor.
     SchemaRequiresAnchor,
     /// Two script keys of one PBC group have the same fingerprint tag.
     SharedIndexTag {
@@ -293,7 +270,7 @@ impl fmt::Display for PipelineError {
             }
             PipelineError::SchemaRequiresAnchor => write!(
                 f,
-                "DB V3 requires a chain or delta anchor to select its seeds and header magic"
+                "DB V4 requires a chain or delta anchor to select its seeds and header magic"
             ),
             PipelineError::SharedIndexTag {
                 table,
@@ -302,13 +279,13 @@ impl fmt::Display for PipelineError {
             } => write!(
                 f,
                 "[{table}] PBC group {group_id}: two script keys share the fingerprint tag \
-                 {tag:016x}; a client could not tell their slots apart. DB V3 tags depend on \
+                 {tag:016x}; a client could not tell their slots apart. DB V4 tags depend on \
                  the anchor block: build at another height."
             ),
             PipelineError::ZeroIndexTag { table, group_id } => write!(
                 f,
                 "[{table}] PBC group {group_id}: a script key has the fingerprint tag 0 (an \
-                 empty slot). DB V3 tags depend on the anchor block: build at another height."
+                 empty slot). DB V4 tags depend on the anchor block: build at another height."
             ),
         }
     }
@@ -439,39 +416,6 @@ pub struct OnionLayout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexCuckooOptions {
-    pub master_seed: u64,
-    pub tag_seed: u64,
-    pub snapshot_anchor: Option<[u8; CHAIN_ANCHOR_BYTES]>,
-    pub delta_anchor: Option<[u8; DELTA_ANCHOR_BYTES]>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexCuckooBuildReport {
-    pub index_entries: u64,
-    pub bins_per_table: u32,
-    pub slots_per_table: u64,
-    pub output_bytes: u64,
-    pub total_placements: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChunkCuckooOptions {
-    pub master_seed: u64,
-    pub snapshot_anchor: Option<[u8; CHAIN_ANCHOR_BYTES]>,
-    pub delta_anchor: Option<[u8; DELTA_ANCHOR_BYTES]>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChunkCuckooBuildReport {
-    pub chunks: u64,
-    pub bins_per_table: u32,
-    pub slots_per_table: u64,
-    pub output_bytes: u64,
-    pub total_placements: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeltaBuildOptions {
     pub dust_threshold_sats: u64,
 }
@@ -521,23 +465,6 @@ pub struct DeltaOnionPackReport {
     pub max_serialized_len: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BucketMerkleBuildReport {
-    pub index_bins_per_table: u32,
-    pub chunk_bins_per_table: u32,
-    pub index_sibling_levels: Vec<u32>,
-    pub chunk_sibling_levels: Vec<u32>,
-    pub tree_count: u32,
-    pub tree_tops_file_bytes: u64,
-    pub roots_file_bytes: u64,
-    pub super_root: [u8; MERKLE_HASH_SIZE],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct BucketMerkleOptions {
-    pub root_only: bool,
-}
-
 #[derive(Debug, Clone)]
 struct FlatEntry<const K: usize> {
     script_hash: [u8; K],
@@ -557,12 +484,6 @@ struct ShortenedEntry {
 
 type TopEntry<const K: usize> = (usize, [u8; K], [u8; TXID_SIZE], u32);
 
-#[derive(Debug, Clone)]
-struct CuckooTableMeta {
-    bins_per_table: usize,
-    header_size: usize,
-}
-
 /// Flat UTXO record of a `K`-byte script key: key, txid(32), vout(4),
 /// amount(8), height(4).
 const fn flat_entry_size<const K: usize>() -> usize {
@@ -577,15 +498,9 @@ fn flat_size_error<const K: usize>(bytes: u64) -> PipelineError {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PerGroupTree {
-    levels: Vec<Vec<Hash256>>,
-    root: Hash256,
-}
-
 /// Group the flat UTXO set by script key into the CHUNK file, the 37-byte
-/// INDEX records (marked DB V3), the top-100 list and the whale list. The
-/// flat input must carry the DB V3 marker.
+/// INDEX records (marked DB V4), the top-100 list and the whale list. The
+/// flat input must carry the DB V4 marker.
 pub fn build_utxo_chunks(
     flat_utxo_path: impl AsRef<Path>,
     out_dir: impl AsRef<Path>,
@@ -943,519 +858,6 @@ pub fn build_delta_onion_pack(
             Err(e)
         }
     }
-}
-
-/// The DPF/HarmonyPIR INDEX cuckoo table: reads 37-byte records, places
-/// them with the DB V3 hashes, writes keyed SHA-256 tags under the DB V3
-/// header magic, and refuses a PBC group in which two script keys share a
-/// fingerprint tag.
-pub fn build_index_cuckoo(
-    index_path: impl AsRef<Path>,
-    output_path: impl AsRef<Path>,
-    options: &IndexCuckooOptions,
-) -> Result<IndexCuckooBuildReport, PipelineError> {
-    let index_path = index_path.as_ref();
-    let output_path = output_path.as_ref();
-    require_schema_marker(index_path)?;
-    if output_path.exists() {
-        return Err(PipelineError::OutputExists(output_path.to_path_buf()));
-    }
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_path = temp_path(output_path);
-    if tmp_path.exists() {
-        return Err(PipelineError::OutputExists(tmp_path));
-    }
-
-    let result = cuckoo::build_index(index_path, &tmp_path, options);
-    match result {
-        Ok(report) => {
-            std::fs::rename(&tmp_path, output_path)?;
-            Ok(report)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(e)
-        }
-    }
-}
-
-/// The DPF/HarmonyPIR CHUNK cuckoo table. Chunks carry no script key: the
-/// INDEX records written beside them must carry the DB V3 marker.
-pub fn build_chunk_cuckoo(
-    chunks_path: impl AsRef<Path>,
-    output_path: impl AsRef<Path>,
-    options: &ChunkCuckooOptions,
-) -> Result<ChunkCuckooBuildReport, PipelineError> {
-    let chunks_path = chunks_path.as_ref();
-    let output_path = output_path.as_ref();
-    schema::require_sibling_schema_marker(chunks_path)?;
-    if output_path.exists() {
-        return Err(PipelineError::OutputExists(output_path.to_path_buf()));
-    }
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_path = temp_path(output_path);
-    if tmp_path.exists() {
-        return Err(PipelineError::OutputExists(tmp_path));
-    }
-
-    let result = cuckoo::build_chunks(chunks_path, &tmp_path, options);
-    match result {
-        Ok(report) => {
-            std::fs::rename(&tmp_path, output_path)?;
-            Ok(report)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(e)
-        }
-    }
-}
-
-pub fn build_bucket_merkle(
-    index_cuckoo_path: impl AsRef<Path>,
-    chunk_cuckoo_path: impl AsRef<Path>,
-    out_dir: impl AsRef<Path>,
-) -> Result<BucketMerkleBuildReport, PipelineError> {
-    build_bucket_merkle_with_options(
-        index_cuckoo_path,
-        chunk_cuckoo_path,
-        out_dir,
-        &BucketMerkleOptions::default(),
-    )
-}
-
-/// The bucket Merkle trees over the DPF/HarmonyPIR INDEX and CHUNK cuckoo
-/// tables; both tables must carry a DB V3 header magic.
-pub fn build_bucket_merkle_with_options(
-    index_cuckoo_path: impl AsRef<Path>,
-    chunk_cuckoo_path: impl AsRef<Path>,
-    out_dir: impl AsRef<Path>,
-    options: &BucketMerkleOptions,
-) -> Result<BucketMerkleBuildReport, PipelineError> {
-    let index_cuckoo_path = index_cuckoo_path.as_ref();
-    let chunk_cuckoo_path = chunk_cuckoo_path.as_ref();
-    let out_dir = out_dir.as_ref();
-    std::fs::create_dir_all(out_dir)?;
-
-    let mut index = bucket_merkle::Input::open(
-        index_cuckoo_path,
-        INDEX_CUCKOO_MAGIC,
-        INDEX_CUCKOO_HEADER_SIZE,
-        INDEX_K,
-        INDEX_SLOTS_PER_BIN,
-        INDEX_PBC_HASHES,
-        INDEX_SLOT_SIZE,
-    )?;
-    let mut chunk = bucket_merkle::Input::open(
-        chunk_cuckoo_path,
-        CHUNK_CUCKOO_MAGIC,
-        CHUNK_CUCKOO_HEADER_SIZE,
-        CHUNK_K,
-        CHUNK_SLOTS_PER_BIN,
-        CHUNK_PBC_HASHES,
-        CHUNK_SLOT_SIZE,
-    )?;
-
-    let index_sibling_levels = compute_sibling_levels(index.meta.bins_per_table);
-    let chunk_sibling_levels = compute_sibling_levels(chunk.meta.bins_per_table);
-    let mut output_paths = vec![out_dir.join(MERKLE_BUCKET_ROOT_FILENAME)];
-    if !options.root_only {
-        output_paths.push(out_dir.join(MERKLE_BUCKET_TREE_TOPS_FILENAME));
-        output_paths.push(out_dir.join(MERKLE_BUCKET_ROOTS_FILENAME));
-        for level in 0..index_sibling_levels.len() {
-            output_paths.push(out_dir.join(merkle_index_sibling_filename(level)));
-        }
-        for level in 0..chunk_sibling_levels.len() {
-            output_paths.push(out_dir.join(merkle_chunk_sibling_filename(level)));
-        }
-    }
-    for path in &output_paths {
-        if path.exists() {
-            return Err(PipelineError::OutputExists(path.clone()));
-        }
-        let tmp = temp_path(path);
-        if tmp.exists() {
-            return Err(PipelineError::OutputExists(tmp));
-        }
-    }
-
-    let result = bucket_merkle::build(
-        &mut index,
-        &mut chunk,
-        out_dir,
-        &index_sibling_levels,
-        &chunk_sibling_levels,
-        options,
-    );
-
-    match result {
-        Ok(report) => {
-            for path in output_paths {
-                std::fs::rename(temp_path(&path), path)?;
-            }
-            Ok(report)
-        }
-        Err(e) => {
-            for path in output_paths {
-                let _ = std::fs::remove_file(temp_path(&path));
-            }
-            Err(e)
-        }
-    }
-}
-
-/// What the headers of the DPF/HarmonyPIR INDEX and CHUNK tables of a build
-/// say, after checking each against its file length.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DpfTablesLayout {
-    pub index_bins_per_table: u32,
-    pub chunk_bins_per_table: u32,
-    pub index_master_seed: u64,
-    pub index_tag_seed: u64,
-    pub chunk_master_seed: u64,
-    pub anchor_bytes: Vec<u8>,
-}
-
-/// Read the headers of `batch_pir_cuckoo.bin` and `chunk_pir_cuckoo.bin`.
-/// Both must be DB V3 tables with the same anchor. The bucket Merkle root is
-/// computed from these two files, so a proof of a DB V3 build has to check
-/// them, not only the Onion tables.
-pub fn inspect_dpf_tables(
-    index_cuckoo_path: impl AsRef<Path>,
-    chunk_cuckoo_path: impl AsRef<Path>,
-) -> Result<DpfTablesLayout, PipelineError> {
-    let read = |path: &Path, magic, header_size, k, slots, hashes, slot_size| {
-        let mut file = File::open(path)?;
-        let mut header = Vec::new();
-        (&mut file)
-            .take((header_size + DELTA_ANCHOR_BYTES) as u64)
-            .read_to_end(&mut header)?;
-        let meta = parse_cuckoo_meta(path, &header, magic, header_size, k, slots, hashes)?;
-        validate_cuckoo_body(
-            path,
-            file.metadata()?.len() as usize,
-            &meta,
-            k,
-            slots * slot_size,
-        )?;
-        header.truncate(meta.header_size);
-        Ok::<_, PipelineError>((meta, header))
-    };
-    let index_cuckoo_path = index_cuckoo_path.as_ref();
-    let (index, index_header) = read(
-        index_cuckoo_path,
-        INDEX_CUCKOO_MAGIC,
-        INDEX_CUCKOO_HEADER_SIZE,
-        INDEX_K,
-        INDEX_SLOTS_PER_BIN,
-        INDEX_PBC_HASHES,
-        INDEX_SLOT_SIZE,
-    )?;
-    let chunk_cuckoo_path = chunk_cuckoo_path.as_ref();
-    let (chunk, chunk_header) = read(
-        chunk_cuckoo_path,
-        CHUNK_CUCKOO_MAGIC,
-        CHUNK_CUCKOO_HEADER_SIZE,
-        CHUNK_K,
-        CHUNK_SLOTS_PER_BIN,
-        CHUNK_PBC_HASHES,
-        CHUNK_SLOT_SIZE,
-    )?;
-    let anchor_bytes = index_header[INDEX_CUCKOO_HEADER_SIZE..].to_vec();
-    if chunk_header[CHUNK_CUCKOO_HEADER_SIZE..] != anchor_bytes {
-        return Err(PipelineError::InvalidCuckooHeader {
-            path: chunk_cuckoo_path.to_path_buf(),
-            reason: "anchor differs from the INDEX table's".into(),
-        });
-    }
-    Ok(DpfTablesLayout {
-        index_bins_per_table: index.bins_per_table as u32,
-        chunk_bins_per_table: chunk.bins_per_table as u32,
-        index_master_seed: u64::from_le_bytes(index_header[24..32].try_into().unwrap()),
-        index_tag_seed: u64::from_le_bytes(index_header[32..40].try_into().unwrap()),
-        chunk_master_seed: u64::from_le_bytes(chunk_header[24..32].try_into().unwrap()),
-        anchor_bytes,
-    })
-}
-
-fn build_index_cuckoo_table(
-    index_data: &[u8],
-    entries: &[usize],
-    group_id: usize,
-    bins_per_table: usize,
-    master_seed: u64,
-) -> Result<Vec<u32>, PipelineError> {
-    let mut table = vec![EMPTY; bins_per_table * INDEX_SLOTS_PER_BIN];
-    let keys = [
-        derive_cuckoo_key(master_seed, group_id, 0),
-        derive_cuckoo_key(master_seed, group_id, 1),
-    ];
-    for local_index in 0..entries.len() {
-        if !cuckoo_insert_index(
-            &mut table,
-            index_data,
-            entries,
-            local_index,
-            &keys,
-            bins_per_table,
-        ) {
-            return Err(PipelineError::CuckooInsertFailed {
-                group_id,
-                local_index,
-            });
-        }
-    }
-    Ok(table)
-}
-
-/// Full-memory reference for the differential test of group spooling.
-#[cfg(test)]
-fn build_chunk_cuckoo_legacy(
-    chunks_path: &Path,
-    output_path: &Path,
-    options: &ChunkCuckooOptions,
-) -> Result<ChunkCuckooBuildReport, PipelineError> {
-    let chunks = std::fs::read(chunks_path)?;
-    if !(chunks.len() as u64).is_multiple_of(CHUNK_SIZE as u64) {
-        return Err(PipelineError::InvalidChunksSize {
-            bytes: chunks.len() as u64,
-        });
-    }
-    let n = chunks.len() / CHUNK_SIZE;
-    if n > u32::MAX as usize {
-        return Err(PipelineError::ChunkIdOverflow(n as u64));
-    }
-
-    let mut group_chunks: Vec<Vec<u32>> = vec![Vec::new(); CHUNK_K];
-    for chunk_id in 0..n as u32 {
-        for group in derive_int_groups_3(chunk_id, CHUNK_K) {
-            group_chunks[group].push(chunk_id);
-        }
-    }
-
-    let max_load = group_chunks.iter().map(Vec::len).max().unwrap_or(0);
-    let mut bins_per_table = compute_bins_per_table(max_load, CHUNK_SLOTS_PER_BIN);
-    let max_retry_bins = max_retry_bins(bins_per_table);
-    let tables = 'retry: loop {
-        let mut tables = Vec::with_capacity(CHUNK_K);
-        for (group_id, chunk_ids) in group_chunks.iter().enumerate() {
-            match build_chunk_cuckoo_table(chunk_ids, group_id, bins_per_table, options.master_seed)
-            {
-                Ok(table) => tables.push(table),
-                Err(PipelineError::CuckooInsertFailed { .. })
-                    if bins_per_table < max_retry_bins =>
-                {
-                    bins_per_table += 1;
-                    continue 'retry;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        break tables;
-    };
-    let slots_per_table = bins_per_table * CHUNK_SLOTS_PER_BIN;
-
-    let mut writer = BufWriter::with_capacity(16 * 1024 * 1024, File::create_new(output_path)?);
-    write_chunk_cuckoo_header(&mut writer, bins_per_table as u32, options)?;
-    for group_id in 0..CHUNK_K {
-        let chunk_ids = &group_chunks[group_id];
-        let table = &tables[group_id];
-        for &local in table {
-            if local == EMPTY {
-                writer.write_all(&[0u8; CHUNK_SLOT_SIZE])?;
-            } else {
-                let chunk_id = chunk_ids[local as usize];
-                let offset = chunk_id as usize * CHUNK_SIZE;
-                writer.write_all(&chunk_id.to_le_bytes())?;
-                writer.write_all(&chunks[offset..offset + CHUNK_SIZE])?;
-            }
-        }
-    }
-    writer.flush()?;
-
-    let output_bytes = chunk_cuckoo_header_size(options) as u64
-        + (CHUNK_K * slots_per_table * CHUNK_SLOT_SIZE) as u64;
-    Ok(ChunkCuckooBuildReport {
-        chunks: n as u64,
-        bins_per_table: bins_per_table as u32,
-        slots_per_table: slots_per_table as u64,
-        output_bytes,
-        total_placements: (n * CHUNK_PBC_HASHES) as u64,
-    })
-}
-
-fn build_chunk_cuckoo_table(
-    chunk_ids: &[u32],
-    group_id: usize,
-    bins_per_table: usize,
-    master_seed: u64,
-) -> Result<Vec<u32>, PipelineError> {
-    let mut table = vec![EMPTY; bins_per_table * CHUNK_SLOTS_PER_BIN];
-    let keys = [
-        derive_cuckoo_key(master_seed, group_id, 0),
-        derive_cuckoo_key(master_seed, group_id, 1),
-    ];
-    for local_index in 0..chunk_ids.len() {
-        if !cuckoo_insert_chunk(&mut table, chunk_ids, local_index, &keys, bins_per_table) {
-            return Err(PipelineError::CuckooInsertFailed {
-                group_id,
-                local_index,
-            });
-        }
-    }
-    Ok(table)
-}
-
-fn parse_cuckoo_meta(
-    path: &Path,
-    data: &[u8],
-    expected_magic: u64,
-    base_header_size: usize,
-    expected_k: usize,
-    expected_slots_per_bin: usize,
-    expected_num_hashes: usize,
-) -> Result<CuckooTableMeta, PipelineError> {
-    if data.len() < base_header_size {
-        return Err(PipelineError::InvalidCuckooHeader {
-            path: path.to_path_buf(),
-            reason: format!("file too small for {base_header_size}-byte header"),
-        });
-    }
-    let magic = u64::from_le_bytes(data[0..8].try_into().unwrap());
-    let Some(anchor_len) = schema::anchor_len(magic, expected_magic) else {
-        let snapshot_magic = expected_magic ^ ANCHOR_MAGIC_V3_SNAPSHOT_XOR;
-        let delta_magic = expected_magic ^ ANCHOR_MAGIC_V3_DELTA_XOR;
-        return Err(PipelineError::SchemaMismatch {
-            path: path.to_path_buf(),
-            reason: format!(
-                "is not a DB V3 table: header magic 0x{magic:016x}, expected snapshot \
-                 0x{snapshot_magic:016x} or delta 0x{delta_magic:016x}"
-            ),
-        });
-    };
-    let header_size = base_header_size + anchor_len;
-    if data.len() < header_size {
-        return Err(PipelineError::InvalidCuckooHeader {
-            path: path.to_path_buf(),
-            reason: format!("truncated anchored header: need {header_size} bytes"),
-        });
-    }
-    let k = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-    let slots_per_bin = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-    let bins_per_table = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
-    let num_hashes = u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize;
-    if k != expected_k {
-        return Err(PipelineError::InvalidCuckooHeader {
-            path: path.to_path_buf(),
-            reason: format!("k={k}, expected {expected_k}"),
-        });
-    }
-    if slots_per_bin != expected_slots_per_bin {
-        return Err(PipelineError::InvalidCuckooHeader {
-            path: path.to_path_buf(),
-            reason: format!("slots_per_bin={slots_per_bin}, expected {expected_slots_per_bin}"),
-        });
-    }
-    if num_hashes != expected_num_hashes {
-        return Err(PipelineError::InvalidCuckooHeader {
-            path: path.to_path_buf(),
-            reason: format!("num_hashes={num_hashes}, expected {expected_num_hashes}"),
-        });
-    }
-    if bins_per_table == 0 {
-        return Err(PipelineError::InvalidCuckooHeader {
-            path: path.to_path_buf(),
-            reason: "bins_per_table must be nonzero".into(),
-        });
-    }
-    Ok(CuckooTableMeta {
-        bins_per_table,
-        header_size,
-    })
-}
-
-fn validate_cuckoo_body(
-    path: &Path,
-    actual_bytes: usize,
-    meta: &CuckooTableMeta,
-    k: usize,
-    bin_size: usize,
-) -> Result<(), PipelineError> {
-    let expected_bytes = meta.header_size + k * meta.bins_per_table * bin_size;
-    if actual_bytes != expected_bytes {
-        return Err(PipelineError::InvalidCuckooBody {
-            path: path.to_path_buf(),
-            expected_bytes: expected_bytes as u64,
-            actual_bytes: actual_bytes as u64,
-        });
-    }
-    Ok(())
-}
-
-fn compute_sibling_levels(bins_per_table: usize) -> Vec<usize> {
-    let mut levels = Vec::new();
-    let mut nodes_at_level = bins_per_table;
-    loop {
-        let num_groups = nodes_at_level.div_ceil(MERKLE_ARITY);
-        if num_groups <= MERKLE_TREE_TOP_THRESHOLD {
-            break;
-        }
-        levels.push(num_groups);
-        nodes_at_level = num_groups;
-    }
-    levels
-}
-
-fn write_one_tree_top<W: Write>(
-    writer: &mut W,
-    tree: &PerGroupTree,
-    cache_from_level: usize,
-) -> Result<(), PipelineError> {
-    let num_cached_levels = tree.levels.len().saturating_sub(cache_from_level);
-    let total_nodes: usize = tree.levels[cache_from_level..].iter().map(Vec::len).sum();
-    writer.write_all(&[cache_from_level as u8])?;
-    writer.write_all(&(total_nodes as u32).to_le_bytes())?;
-    writer.write_all(&(MERKLE_ARITY as u16).to_le_bytes())?;
-    writer.write_all(&[num_cached_levels as u8])?;
-    for level in &tree.levels[cache_from_level..] {
-        writer.write_all(&(level.len() as u32).to_le_bytes())?;
-        for hash in level {
-            writer.write_all(hash)?;
-        }
-    }
-    Ok(())
-}
-
-fn write_roots(path: &Path, roots: &[Hash256]) -> Result<(), PipelineError> {
-    let mut writer = BufWriter::new(File::create_new(path)?);
-    for root in roots {
-        writer.write_all(root)?;
-    }
-    writer.flush()?;
-    Ok(())
-}
-
-fn bucket_sib_magic(table_type: u8, level: u8) -> u64 {
-    0xBA7C_B000_0000_0000u64 | ((table_type as u64) << 40) | ((level as u64) << 16)
-}
-
-fn merkle_index_sibling_filename(level: usize) -> String {
-    format!("merkle_bucket_index_sib_L{level}.bin")
-}
-
-fn merkle_chunk_sibling_filename(level: usize) -> String {
-    format!("merkle_bucket_chunk_sib_L{level}.bin")
-}
-
-fn compute_bin_leaf_hash(bin_index: u32, bin_content: &[u8]) -> Hash256 {
-    let mut preimage = Vec::with_capacity(4 + bin_content.len());
-    preimage.extend_from_slice(&bin_index.to_le_bytes());
-    preimage.extend_from_slice(bin_content);
-    sha256(&preimage)
 }
 
 fn compute_parent_n(children: &[Hash256]) -> Hash256 {
@@ -1975,55 +1377,6 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()))
 }
 
-fn write_index_cuckoo_header<W: Write>(
-    writer: &mut W,
-    bins_per_table: u32,
-    options: &IndexCuckooOptions,
-) -> Result<(), PipelineError> {
-    let anchor = header_anchor(options.snapshot_anchor, options.delta_anchor);
-    let magic = schema::magic(INDEX_CUCKOO_MAGIC, anchor.as_ref())?;
-    writer.write_all(&magic.to_le_bytes())?;
-    writer.write_all(&(INDEX_K as u32).to_le_bytes())?;
-    writer.write_all(&(INDEX_SLOTS_PER_BIN as u32).to_le_bytes())?;
-    writer.write_all(&bins_per_table.to_le_bytes())?;
-    writer.write_all(&(INDEX_PBC_HASHES as u32).to_le_bytes())?;
-    writer.write_all(&options.master_seed.to_le_bytes())?;
-    writer.write_all(&options.tag_seed.to_le_bytes())?;
-    if let Some(anchor) = anchor {
-        anchor.write_to(writer)?;
-    }
-    Ok(())
-}
-
-fn write_chunk_cuckoo_header<W: Write>(
-    writer: &mut W,
-    bins_per_table: u32,
-    options: &ChunkCuckooOptions,
-) -> Result<(), PipelineError> {
-    let anchor = header_anchor(options.snapshot_anchor, options.delta_anchor);
-    let magic = schema::magic(CHUNK_CUCKOO_MAGIC, anchor.as_ref())?;
-    writer.write_all(&magic.to_le_bytes())?;
-    writer.write_all(&(CHUNK_K as u32).to_le_bytes())?;
-    writer.write_all(&(CHUNK_SLOTS_PER_BIN as u32).to_le_bytes())?;
-    writer.write_all(&bins_per_table.to_le_bytes())?;
-    writer.write_all(&(CHUNK_PBC_HASHES as u32).to_le_bytes())?;
-    writer.write_all(&options.master_seed.to_le_bytes())?;
-    if let Some(anchor) = anchor {
-        anchor.write_to(writer)?;
-    }
-    Ok(())
-}
-
-fn index_cuckoo_header_size(options: &IndexCuckooOptions) -> usize {
-    INDEX_CUCKOO_HEADER_SIZE
-        + header_anchor(options.snapshot_anchor, options.delta_anchor).map_or(0, |a| a.len())
-}
-
-fn chunk_cuckoo_header_size(options: &ChunkCuckooOptions) -> usize {
-    CHUNK_CUCKOO_HEADER_SIZE
-        + header_anchor(options.snapshot_anchor, options.delta_anchor).map_or(0, |a| a.len())
-}
-
 fn header_anchor(
     snapshot_anchor: Option<[u8; CHAIN_ANCHOR_BYTES]>,
     delta_anchor: Option<[u8; DELTA_ANCHOR_BYTES]>,
@@ -2066,27 +1419,6 @@ fn onion_index_slots_per_bin(entry_size: usize) -> Result<usize, PipelineError> 
         });
     }
     Ok(slots_per_bin)
-}
-
-fn build_merkle_group_tree(leaf_hashes: Vec<Hash256>, arity: usize) -> PerGroupTree {
-    let mut levels = vec![leaf_hashes];
-    loop {
-        let prev = levels.last().unwrap();
-        if prev.len() <= 1 {
-            break;
-        }
-        let mut next = Vec::with_capacity(prev.len().div_ceil(arity));
-        for i in 0..prev.len().div_ceil(arity) {
-            let start = i * arity;
-            let end = (start + arity).min(prev.len());
-            let mut children = prev[start..end].to_vec();
-            children.resize(arity, ZERO_HASH);
-            next.push(compute_parent_n(&children));
-        }
-        levels.push(next);
-    }
-    let root = levels.last().unwrap()[0];
-    PerGroupTree { levels, root }
 }
 
 fn write_onion_index_entry<W: Write>(
@@ -2565,117 +1897,6 @@ fn derive_cuckoo_key(master_seed: u64, group_id: usize, hash_fn: usize) -> u64 {
 #[inline]
 fn cuckoo_hash_int(id: u32, key: u64, num_bins: usize) -> usize {
     (splitmix64((id as u64) ^ key) % num_bins as u64) as usize
-}
-
-fn cuckoo_insert_index(
-    table: &mut [u32],
-    index_data: &[u8],
-    entries: &[usize],
-    local_index: usize,
-    keys: &[u64; INDEX_CUCKOO_HASHES],
-    bins_per_table: usize,
-) -> bool {
-    let hash_fn = |idx: usize, hf: usize| -> usize {
-        let offset = entries[idx] * INDEX_RECORD_SIZE_V3;
-        let script_hash = &index_data[offset..offset + SCRIPT_HASH_SIZE_V3];
-        cuckoo_hash_v3(script_hash, keys[hf], bins_per_table)
-    };
-
-    for hf in 0..INDEX_CUCKOO_HASHES {
-        let bin = hash_fn(local_index, hf);
-        let base = bin * INDEX_SLOTS_PER_BIN;
-        for s in 0..INDEX_SLOTS_PER_BIN {
-            if table[base + s] == EMPTY {
-                table[base + s] = local_index as u32;
-                return true;
-            }
-        }
-    }
-
-    let mut current = local_index;
-    let mut current_bin = hash_fn(current, 0);
-    for kick in 0..CUCKOO_MAX_KICKS {
-        let base = current_bin * INDEX_SLOTS_PER_BIN;
-        let evict_slot = kick % INDEX_SLOTS_PER_BIN;
-        let evicted = table[base + evict_slot] as usize;
-        table[base + evict_slot] = current as u32;
-
-        let mut alt_bin = current_bin;
-        for hf in 0..INDEX_CUCKOO_HASHES {
-            let bin = hash_fn(evicted, hf);
-            if bin != current_bin {
-                alt_bin = bin;
-                break;
-            }
-        }
-
-        let alt_base = alt_bin * INDEX_SLOTS_PER_BIN;
-        for s in 0..INDEX_SLOTS_PER_BIN {
-            if table[alt_base + s] == EMPTY {
-                table[alt_base + s] = evicted as u32;
-                return true;
-            }
-        }
-
-        current = evicted;
-        current_bin = alt_bin;
-    }
-
-    false
-}
-
-fn cuckoo_insert_chunk(
-    table: &mut [u32],
-    chunk_ids: &[u32],
-    local_index: usize,
-    keys: &[u64; CHUNK_CUCKOO_HASHES],
-    bins_per_table: usize,
-) -> bool {
-    let hash_fn = |idx: usize, hf: usize| -> usize {
-        cuckoo_hash_int(chunk_ids[idx], keys[hf], bins_per_table)
-    };
-
-    for hf in 0..CHUNK_CUCKOO_HASHES {
-        let bin = hash_fn(local_index, hf);
-        let base = bin * CHUNK_SLOTS_PER_BIN;
-        for s in 0..CHUNK_SLOTS_PER_BIN {
-            if table[base + s] == EMPTY {
-                table[base + s] = local_index as u32;
-                return true;
-            }
-        }
-    }
-
-    let mut current = local_index;
-    let mut current_bin = hash_fn(current, 0);
-    for kick in 0..CUCKOO_MAX_KICKS {
-        let base = current_bin * CHUNK_SLOTS_PER_BIN;
-        let evict_slot = kick % CHUNK_SLOTS_PER_BIN;
-        let evicted = table[base + evict_slot] as usize;
-        table[base + evict_slot] = current as u32;
-
-        let mut alt_bin = current_bin;
-        for hf in 0..CHUNK_CUCKOO_HASHES {
-            let bin = hash_fn(evicted, hf);
-            if bin != current_bin {
-                alt_bin = bin;
-                break;
-            }
-        }
-
-        let alt_base = alt_bin * CHUNK_SLOTS_PER_BIN;
-        for s in 0..CHUNK_SLOTS_PER_BIN {
-            if table[alt_base + s] == EMPTY {
-                table[alt_base + s] = evicted as u32;
-                return true;
-            }
-        }
-
-        current = evicted;
-        current_bin = alt_bin;
-    }
-
-    false
 }
 
 fn push_top_entry<const K: usize>(heap: &mut BinaryHeap<Reverse<TopEntry<K>>>, entry: TopEntry<K>) {

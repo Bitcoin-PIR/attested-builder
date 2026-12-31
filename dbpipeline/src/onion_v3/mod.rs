@@ -23,6 +23,7 @@ mod tests;
 const INDEX_LEAF_DOMAIN: &[u8] = b"BPIR_ONION_INDEX_V3\0";
 const ENTRY_LEAF_DOMAIN: &[u8] = b"BPIR_ONION_ENTRY_V3\0";
 const SUPER_ROOT_DOMAIN: &[u8] = b"BPIR_ONION_SUPER_ROOT_V3\0";
+const ZERO_HASH: Hash256 = [0u8; MERKLE_HASH_SIZE];
 /// Arity written in a tree-top record.
 const TREE_ARITY: u16 = 2;
 /// Onion files that a DB V3 full-build directory never holds: the NTT forms

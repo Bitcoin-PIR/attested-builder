@@ -52,7 +52,7 @@ jobs:
       - name: Install busybox-static for initrd stat parity test
         run: sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static
       - run: cargo test --locked --workspace --all-targets
-      - name: DB V3 regtest E2E pipeline (golden files of the reference build; 7680 and 3328)
+      - name: DB V4 regtest E2E pipeline (7680 and 3328)
         run: |
           bash scripts/local-regtest-e2e.sh
           ONION_ENTRY_SIZE=3328 bash scripts/local-regtest-e2e.sh

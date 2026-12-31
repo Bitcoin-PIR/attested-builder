@@ -1,6 +1,6 @@
 use ed25519_dalek::SigningKey;
 use rootbundle::{
-    sign_root_bundle, BuildKind, BuildParamsV3, ChainAnchor, NamedRoot, RootBundlePayload,
+    sign_root_bundle, BuildKind, BuildParamsV4, ChainAnchor, NamedRoot, RootBundlePayload,
     SignedRootBundle,
 };
 
@@ -72,68 +72,37 @@ fn v1_payload_and_signed_bundle_are_byte_stable() {
     assert_eq!(decoded.verify_quorum(&trusted, 2), Ok(2));
 }
 
-/// The DB V3 build-params preimage and hash. Shared with BitcoinPIR:
+/// The DB V4 build-params preimage and hash. Shared with BitcoinPIR:
 /// `vendor/rootbundle`, `pir-db-attest` and the web verifier assert the same
-/// bytes. The DPF and Onion bin counts differ so the two pairs cannot be
-/// swapped unnoticed.
+/// bytes.
 #[test]
-fn v3_build_params_are_byte_stable_and_bind_the_onion_bins() {
-    let params = BuildParamsV3::current(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572);
+fn v4_build_params_are_byte_stable_and_bind_the_onion_bins() {
+    let params = BuildParamsV4::current(3_328, 964_962, 10_452, 38_572);
     assert_eq!(
         hex::encode(params.encode()),
-        "0300500020002000250028000100080027004b000300b4a10800040002000d0014040000c000c07cba2800\
-         0150000300063e1000030002002c0015020000c000c07cba200000000d000027000f00cc0050000800\
-         20000800020062b90e00d4280000ac960000"
+        "040050002000200025002800010008002700000d00004b0050000f00cc0020000800020062b90e00d4280000ac960000"
     );
     assert_eq!(
         hex::encode(params.params_hash()),
-        "487b37b74690ab4310b1fafc5331fadd45097f18ef35dbac5d4130890b34eab0"
+        "83f0dd1118c039905b3155c83b0e9921cd035623827d20fe43850948774c9a64"
     );
     assert_eq!(
         hex::encode(
-            BuildParamsV3 {
+            BuildParamsV4 {
                 onion_entry_size: 7_680,
                 ..params
             }
             .params_hash()
         ),
-        "9d7955eaad3a85531529665e8101c4839ca3c93eb0627029211a94de8ea8b301"
+        "f75c99e261faa3b7939d7efac822ae17494c44e8b83d61fc719772124001fa2c"
     );
 
-    let mut changed = [params; 6];
-    changed[0].index_bins_per_table += 1;
-    changed[1].chunk_bins_per_table += 1;
-    changed[2].onion_entry_size += 32;
-    changed[3].onion_total_packed_entries += 1;
-    changed[4].onion_index_bins_per_table += 1;
-    changed[5].onion_chunk_bins_per_table += 1;
+    let mut changed = [params; 4];
+    changed[0].onion_entry_size += 32;
+    changed[1].onion_total_packed_entries += 1;
+    changed[2].onion_index_bins_per_table += 1;
+    changed[3].onion_chunk_bins_per_table += 1;
     for other in changed {
         assert_ne!(other.params_hash(), params.params_hash());
     }
-}
-
-/// The Onion trailer of the V3 preimage: Onion INDEX record size (39), slot
-/// size (15), slots per bin, CHUNK groups (80), bucket Merkle arity (8),
-/// Merkle hash size (32), the Merkle sibling levels stored in each Onion bin
-/// (8) and the Onion Merkle arity (2), then the three Onion dimensions:
-/// 102 bytes.
-#[test]
-fn v3_build_params_onion_trailer_layout() {
-    let v3 = BuildParamsV3::current(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572).encode();
-    assert_eq!(v3.len(), 102);
-    let u16_at = |at: usize| u16::from_le_bytes(v3[at..at + 2].try_into().unwrap());
-    assert_eq!(u16_at(74), 39);
-    assert_eq!(u16_at(76), 15);
-    // 3,328-byte bins: (3,328 - 256) / 15 slots of 15 bytes.
-    assert_eq!(u16_at(78), 204);
-    assert_eq!(u16_at(80), 80);
-    assert_eq!(u16_at(82), 8);
-    assert_eq!(u16_at(84), 32);
-    assert_eq!(u16_at(86), 8);
-    assert_eq!(u16_at(88), 2);
-    let u32_at = |at: usize| u32::from_le_bytes(v3[at..at + 4].try_into().unwrap());
-    assert_eq!(u32_at(70), 3_328);
-    assert_eq!(u32_at(90), 964_962);
-    assert_eq!(u32_at(94), 10_452);
-    assert_eq!(u32_at(98), 38_572);
 }

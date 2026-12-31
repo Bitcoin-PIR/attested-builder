@@ -13,7 +13,7 @@ const DEFAULT_PROGRESS_INTERVAL_COINS: u64 = 5_000_000;
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().collect();
-    // Every stage builds DB V3; a stage accepts `--schema-v3` and ignores it.
+    // Every stage builds DB V4; a stage accepts `--schema-v4` and ignores it.
     match schema::take_schema_flag(&mut args) {
         Ok(()) => {}
         Err(e) => {
@@ -51,41 +51,24 @@ fn main() -> ExitCode {
         Some("build-onion-merkle") if (5..=6).contains(&args.len()) => {
             build_onion_merkle(&args[2], &args[3], &args[4], args.get(5))
         }
-        Some("build-index-cuckoo") if args.len() == 4 || args.len() == 6 => {
-            match parse_optional_anchor(&args, 4) {
-                Ok(anchor) => build_index_cuckoo(&args[2], &args[3], anchor),
-                Err(code) => code,
-            }
-        }
-        Some("build-chunk-cuckoo") if args.len() == 4 || args.len() == 6 => {
-            match parse_optional_anchor(&args, 4) {
-                Ok(anchor) => build_chunk_cuckoo(&args[2], &args[3], anchor),
-                Err(code) => code,
-            }
-        }
-        Some("build-bucket-merkle") if args.len() == 5 || args.len() == 6 => {
-            build_bucket_merkle(&args[2], &args[3], &args[4], args.get(5))
-        }
-        Some("build-root-bundle-payload-v3") if args.len() == 11 => {
-            root_payload::build_root_bundle_payload_v3(
-                &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
-                &args[10],
+        Some("build-root-bundle-payload-v4") if args.len() == 9 => {
+            root_payload::build_root_bundle_payload_v4(
+                &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8],
             )
         }
-        Some("build-delta-root-bundle-payload-v3") if args.len() == 12 => {
-            root_payload::build_delta_root_bundle_payload_v3(
+        Some("build-delta-root-bundle-payload-v4") if args.len() == 10 => {
+            root_payload::build_delta_root_bundle_payload_v4(
                 &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
-                &args[10], &args[11],
             )
         }
         Some("write-build-receipt") if args.len() == 6 => {
             receipt::write_build_receipt(&args[2], &args[3], &args[4], &args[5])
         }
-        Some("write-build-evidence-v3") if args.len() == 10 => evidence::write_build_evidence_v3(
+        Some("write-build-evidence-v4") if args.len() == 10 => evidence::write_build_evidence_v4(
             &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
         ),
-        Some("write-delta-build-evidence-v3") if args.len() == 10 => {
-            evidence::write_delta_build_evidence_v3(
+        Some("write-delta-build-evidence-v4") if args.len() == 10 => {
+            evidence::write_delta_build_evidence_v4(
                 &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9],
             )
         }
@@ -178,7 +161,7 @@ fn materialize_utxo_set(
         eprintln!("error: output already exists: {out_chain_anchor}");
         return ExitCode::from(1);
     }
-    // The flat records are headerless: the file is marked DB V3 before it is
+    // The flat records are headerless: the file is marked DB V4 before it is
     // installed, so it is never visible without its marker.
     if let Err(e) = dbpipeline::refuse_stale_schema_marker(out_utxo_set)
         .and_then(|()| dbpipeline::record_schema_marker(out_utxo_set))
@@ -264,14 +247,11 @@ fn usage(bin: &str) {
   {bin} build-onion-data-cuckoo <onion_packed_entries.bin> <out-dir> [entry-size] --anchor <chain-or-delta-anchor.bin>\n\
   {bin} build-onion-index-cuckoo <onion_index.bin> <out-dir> [entry-size] --anchor <chain-or-delta-anchor.bin>\n\
   {bin} build-onion-merkle <onion_index_bins.bin> <onion_packed_entries.bin> <out-dir> [entry-size]\n\
-  {bin} build-index-cuckoo <utxo_chunks_index_nodust.bin> <out-batch_pir_cuckoo.bin> --anchor <chain-or-delta-anchor.bin>\n\
-  {bin} build-chunk-cuckoo <utxo_chunks_nodust.bin> <out-chunk_pir_cuckoo.bin> --anchor <chain-or-delta-anchor.bin>\n\
-  {bin} build-bucket-merkle <batch_pir_cuckoo.bin> <chunk_pir_cuckoo.bin> <out-dir> [--root-only]\n\
-  {bin} build-root-bundle-payload-v3 <out-dir> <network-magic-hex> <chain_anchor.bin> <muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
-  {bin} build-delta-root-bundle-payload-v3 <out-dir> <network-magic-hex> <delta_anchor.bin> <from-muhash-display-hex> <to-muhash-display-hex> <index-bins-per-table> <chunk-bins-per-table> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
+  {bin} build-root-bundle-payload-v4 <out-dir> <network-magic-hex> <chain_anchor.bin> <muhash-display-hex> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
+  {bin} build-delta-root-bundle-payload-v4 <out-dir> <network-magic-hex> <delta_anchor.bin> <from-muhash-display-hex> <to-muhash-display-hex> <onion-entry-size> <issued-at-unix> <out-payload.bin>\n\
   {bin} write-build-receipt <signed-root-bundle.bin> <snapshot.dat> <core-version> <out-receipt.txt>\n\
-  {bin} write-build-evidence-v3 <out-dir> <snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
-  {bin} write-delta-build-evidence-v3 <out-dir> <to-snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
+  {bin} write-build-evidence-v4 <out-dir> <snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
+  {bin} write-delta-build-evidence-v4 <out-dir> <to-snapshot.dat> <core-version> <builder-git-commit> <builder-bin> <tee-platform> <tee-image-measurement-hex-or-none> <out-evidence.bin>\n\
   {bin} inspect-build-evidence <build-evidence.bin>\n\
   {bin} verify-build-evidence <build-evidence.bin> [--snapshot <snapshot.dat>] [--builder-bin <path>] [--payload <root-bundle-payload.bin>] [--database-manifest <path>] [--all-artifacts-manifest <path>] [--server-db-manifest <path>] [--expected-muhash <hex>] [--expected-anchor-height <height>] [--expected-anchor-hash <hex>] [--expected-report-data <64-byte-hex>] [--sev-snp-report <report.bin>]\n\
   {bin} write-tee-report-data <build-evidence.bin> <out-report-data.bin>\n\
@@ -281,23 +261,11 @@ fn usage(bin: &str) {
   {bin} sign-root-bundle <payload.bin> <builder-key.txt> <out-signed-root-bundle.bin>\n\
   {bin} verify-root-bundle <signed-root-bundle.bin> <threshold> <trusted-pubkey-hex> [trusted-pubkey-hex...]\n\
 \n\
-Every stage builds DB V3 (32-byte SHA-256 script keys, in-bin Onion Merkle).\n\
-The stages from materialize-utxo-set to build-bucket-merkle accept --schema-v3\n\
+Every stage builds DB V4 (OnionPIR-only, 32-byte SHA-256 script keys, in-bin Onion Merkle).\n\
+The stages from materialize-utxo-set to build-onion-merkle accept --schema-v4\n\
 and ignore it. build-onion-merkle writes the Merkle paths into both files in\n\
-place. A stage refuses inputs that a DB V3 stage did not write."
+place. A stage refuses inputs that a DB V4 stage did not write."
     );
-}
-
-fn parse_optional_anchor(args: &[String], start: usize) -> Result<Option<&str>, ExitCode> {
-    if args.len() == start {
-        return Ok(None);
-    }
-    if args.len() == start + 2 && args[start] == "--anchor" {
-        return Ok(Some(&args[start + 1]));
-    }
-    eprintln!("error: expected optional argument shape: --anchor <chain-or-delta-anchor.bin>");
-    usage(&args[0]);
-    Err(ExitCode::from(2))
 }
 
 fn build_utxo_chunks(flat_utxo_set: &str, out_dir: &str, partitions: Option<&String>) -> ExitCode {
@@ -646,128 +614,13 @@ fn parse_onion_entry_size_and_anchor(
     Ok((entry_size, anchor_path))
 }
 
-fn build_index_cuckoo(index_file: &str, output_file: &str, anchor_path: Option<&str>) -> ExitCode {
-    let options = match index_cuckoo_options(anchor_path) {
-        Ok(options) => options,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    match dbpipeline::build_index_cuckoo(index_file, output_file, &options) {
-        Ok(report) => {
-            println!("index_entries={}", report.index_entries);
-            println!("bins_per_table={}", report.bins_per_table);
-            println!("slots_per_table={}", report.slots_per_table);
-            println!("total_placements={}", report.total_placements);
-            println!("output_bytes={}", report.output_bytes);
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn build_chunk_cuckoo(chunks_file: &str, output_file: &str, anchor_path: Option<&str>) -> ExitCode {
-    let options = match chunk_cuckoo_options(anchor_path) {
-        Ok(options) => options,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    match dbpipeline::build_chunk_cuckoo(chunks_file, output_file, &options) {
-        Ok(report) => {
-            println!("chunks={}", report.chunks);
-            println!("bins_per_table={}", report.bins_per_table);
-            println!("slots_per_table={}", report.slots_per_table);
-            println!("total_placements={}", report.total_placements);
-            println!("output_bytes={}", report.output_bytes);
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn build_bucket_merkle(
-    index_cuckoo: &str,
-    chunk_cuckoo: &str,
-    out_dir: &str,
-    mode: Option<&String>,
-) -> ExitCode {
-    let root_only = match mode.map(String::as_str) {
-        None => false,
-        Some("--root-only") => true,
-        Some(arg) => {
-            eprintln!("error: unexpected argument for build-bucket-merkle: {arg}");
-            return ExitCode::from(2);
-        }
-    };
-    let options = dbpipeline::BucketMerkleOptions { root_only };
-    match dbpipeline::build_bucket_merkle_with_options(
-        index_cuckoo,
-        chunk_cuckoo,
-        out_dir,
-        &options,
-    ) {
-        Ok(report) => {
-            println!("index_bins_per_table={}", report.index_bins_per_table);
-            println!("chunk_bins_per_table={}", report.chunk_bins_per_table);
-            println!("index_sibling_levels={:?}", report.index_sibling_levels);
-            println!("chunk_sibling_levels={:?}", report.chunk_sibling_levels);
-            println!("tree_count={}", report.tree_count);
-            println!("tree_tops_file_bytes={}", report.tree_tops_file_bytes);
-            println!("roots_file_bytes={}", report.roots_file_bytes);
-            println!("super_root={}", hex::encode(report.super_root));
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-/// The anchor a DB V3 table's seeds and header magic derive from.
+/// The anchor a DB V4 table's seeds and header magic derive from.
 fn require_anchor(anchor_path: Option<&str>) -> Result<AnchorSeedSource, String> {
     let path = anchor_path.ok_or(
-        "the stage requires --anchor <chain-or-delta-anchor.bin>: the DB V3 seeds and header \
+        "the stage requires --anchor <chain-or-delta-anchor.bin>: the DB V4 seeds and header \
          magic derive from it",
     )?;
     load_anchor_seed_source(path)
-}
-
-fn index_cuckoo_options(
-    anchor_path: Option<&str>,
-) -> Result<dbpipeline::IndexCuckooOptions, String> {
-    let source = require_anchor(anchor_path)?;
-    source.print_seed_source();
-    println!("index_master_seed=0x{:016x}", source.index_master_seed());
-    println!("index_tag_seed=0x{:016x}", source.index_tag_seed());
-    Ok(dbpipeline::IndexCuckooOptions {
-        master_seed: source.index_master_seed(),
-        tag_seed: source.index_tag_seed(),
-        snapshot_anchor: source.snapshot_anchor_bytes(),
-        delta_anchor: source.delta_anchor_bytes(),
-    })
-}
-
-fn chunk_cuckoo_options(
-    anchor_path: Option<&str>,
-) -> Result<dbpipeline::ChunkCuckooOptions, String> {
-    let source = require_anchor(anchor_path)?;
-    source.print_seed_source();
-    println!("chunk_master_seed=0x{:016x}", source.chunk_master_seed());
-    Ok(dbpipeline::ChunkCuckooOptions {
-        master_seed: source.chunk_master_seed(),
-        snapshot_anchor: source.snapshot_anchor_bytes(),
-        delta_anchor: source.delta_anchor_bytes(),
-    })
 }
 
 fn onion_data_cuckoo_options(
@@ -906,56 +759,6 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn parse_optional_anchor_returns_none_when_no_extra_args() {
-        let argv = args(&[
-            "pir-attested-builder",
-            "build-index-cuckoo",
-            "in.bin",
-            "out.bin",
-        ]);
-        assert!(matches!(parse_optional_anchor(&argv, 4), Ok(None)));
-    }
-
-    #[test]
-    fn parse_optional_anchor_accepts_anchor_value() {
-        let argv = args(&[
-            "pir-attested-builder",
-            "build-index-cuckoo",
-            "in.bin",
-            "out.bin",
-            "--anchor",
-            "anchor.bin",
-        ]);
-        match parse_optional_anchor(&argv, 4) {
-            Ok(Some(path)) => assert_eq!(path, "anchor.bin"),
-            other => panic!("expected Ok(Some(\"anchor.bin\")), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_optional_anchor_rejects_malformed_extra_args() {
-        // `--anchor` without a value
-        let argv = args(&[
-            "pir-attested-builder",
-            "build-index-cuckoo",
-            "in.bin",
-            "out.bin",
-            "--anchor",
-        ]);
-        assert_eq!(parse_optional_anchor(&argv, 4), Err(ExitCode::from(2)));
-
-        // trailing positional arg without `--anchor` flag
-        let argv = args(&[
-            "pir-attested-builder",
-            "build-index-cuckoo",
-            "in.bin",
-            "out.bin",
-            "unexpected.bin",
-        ]);
-        assert_eq!(parse_optional_anchor(&argv, 4), Err(ExitCode::from(2)));
     }
 
     #[test]

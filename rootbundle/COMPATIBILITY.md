@@ -22,23 +22,21 @@ The payload vector (`testdata/v1_*.hex`, payload version 1 under the
 payload encoding treats it as an opaque value, whatever build-parameter
 encoding produced it.
 
-## DB V3 build parameters
+## DB V4 build parameters
 
-`BuildParamsV3` (`src/v3.rs`) is the build-parameter encoding of DB V3, with
-its own hash domain, `BPIR_BUILD_PARAMS_V3\0`. The DB V3 seed domain is
+`BuildParamsV4` (`src/v4.rs`) is the build-parameter encoding of DB V4
+(OnionPIR-only, no DPF cuckoo or bucket Merkle fields), with its own hash
+domain, `BPIR_BUILD_PARAMS_V4\0`. The seed domain remains
 `SEED_TAG_PREFIX_V2` (`BitcoinPIR/seed/v2/`).
 
-The encoding is 102 bytes. After `merkle_hash_bytes` come
-`in_bin_merkle_levels` (8: every OnionPIR bin ends in 256 bytes of binary
-Merkle siblings) and the Onion `merkle_arity` (2), and
-`index_slots_per_bin` is `(onion_entry_size - 256) / 15`. The fingerprint tag
-is 8 bytes (a keyed SHA-256 over the seed and the script key), so the INDEX
-slots are 13 bytes and the Onion INDEX slots 15.
+The encoding is 48 bytes. `index_slots_per_bin` is
+`(onion_entry_size - 256) / 15`, followed by the three Onion dimensions
+(`onion_total_packed_entries`, `onion_index_bins_per_table`,
+`onion_chunk_bins_per_table`).
 
-The V3 preimage and hash vectors in `tests/golden_vectors.rs` are shared with
+The V4 preimage and hash vectors in `tests/golden_vectors.rs` are shared with
 the BitcoinPIR repository (`vendor/rootbundle`, `pir-db-attest` and the web
-verifier assert the same bytes). The V3 seed vectors in `src/lib.rs` equal
-`pir_core::seeds` there. Change them in both repositories together.
+verifier assert the same bytes).
 
 ## Versions
 
@@ -53,3 +51,6 @@ verifier assert the same bytes). The V3 seed vectors in `src/lib.rs` equal
   signing preimage, decoder, quorum semantics, `BuildParamsV3` and the DB V3
   seed functions are byte-for-byte those of `v0.2.0`: the checked-in vectors
   are unchanged.
+- `rootbundle-v0.4.0`: DB V4 only (OnionPIR-only). Replaces `BuildParamsV3`
+  with the 48-byte `BuildParamsV4`. The payload encoding, signing preimage,
+  decoder, quorum semantics and `seed/v2` seed functions are unchanged.
