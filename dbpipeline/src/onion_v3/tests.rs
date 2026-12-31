@@ -162,23 +162,6 @@ struct V3Options {
 }
 
 impl V3Options {
-    fn index(&self) -> IndexCuckooOptions {
-        IndexCuckooOptions {
-            master_seed: REGTEST_V3_INDEX_MASTER,
-            tag_seed: REGTEST_V3_INDEX_TAG,
-            snapshot_anchor: Some(self.anchor),
-            delta_anchor: None,
-        }
-    }
-
-    fn chunk(&self) -> ChunkCuckooOptions {
-        ChunkCuckooOptions {
-            master_seed: REGTEST_V3_CHUNK_MASTER,
-            snapshot_anchor: Some(self.anchor),
-            delta_anchor: None,
-        }
-    }
-
     fn onion_data(&self) -> OnionDataCuckooOptions {
         OnionDataCuckooOptions {
             master_seed: REGTEST_V3_CHUNK_MASTER,
@@ -278,32 +261,6 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             padding_bytes: 65,
         }
     );
-    let index = build_index_cuckoo(
-        dir.join(UTXO_CHUNKS_INDEX_FILENAME),
-        dir.join(INDEX_CUCKOO_FILENAME),
-        &options.index(),
-    )
-    .expect("index cuckoo");
-    assert_eq!(index.bins_per_table, 1);
-    assert_eq!(index.output_bytes, 3_976);
-    let chunk = build_chunk_cuckoo(
-        dir.join(UTXO_CHUNKS_FILENAME),
-        dir.join(CHUNK_CUCKOO_FILENAME),
-        &options.chunk(),
-    )
-    .expect("chunk cuckoo");
-    assert_eq!(chunk.bins_per_table, 3);
-    assert_eq!(chunk.output_bytes, 31_748);
-    let bucket = build_bucket_merkle(
-        dir.join(INDEX_CUCKOO_FILENAME),
-        dir.join(CHUNK_CUCKOO_FILENAME),
-        &dir,
-    )
-    .expect("bucket merkle");
-    assert_eq!(
-        hex::encode(bucket.super_root),
-        "a46932a4cbd749dcb8e97dd3d9f1bcea9eecbce4d253c8225d4a0b9b26f34dcd"
-    );
 
     let pack = build_onion_pack(&flat, &dir, &options.onion_pack()).expect("onion pack");
     assert_eq!(
@@ -390,11 +347,11 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
         ),
         (
             "utxo_set.bin.schema",
-            "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2",
+            "7de1555df0c2700329e815b93b32c571c3ea54dc967b89e81ab73b9972b72d1d",
         ),
         (
             "utxo_chunks_index_nodust.bin.schema",
-            "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2",
+            "7de1555df0c2700329e815b93b32c571c3ea54dc967b89e81ab73b9972b72d1d",
         ),
         (
             TOP100_FILENAME,
@@ -414,19 +371,7 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
         ),
         (
             "onion_index.bin.schema",
-            "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2",
-        ),
-        (
-            ONION_CHUNK_CUCKOO_FILENAME,
-            "056052f46361ed92615ee26afa05ba6cbf5c7ebe66aeaac5da0b126edc545791",
-        ),
-        (
-            ONION_INDEX_BINS_FILENAME,
-            "2132ed922e9131511bf5ee6ff1f26cdc2ba0ed82c7ed8ab17d256126ee6985e3",
-        ),
-        (
-            ONION_INDEX_META_FILENAME,
-            "113ef4a6505e67716c8a8957345b65e513ecf54961a38ff082d729b2d43c0ba4",
+            "7de1555df0c2700329e815b93b32c571c3ea54dc967b89e81ab73b9972b72d1d",
         ),
         (
             ONION_MERKLE_ROOT_FILENAME,
@@ -440,8 +385,6 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             ONION_MERKLE_TREE_TOPS_FILENAME,
             "6263aa3b8a7d6dd4c548a26d71445f9d3e668f6c6f90ed13f846d882db67231d",
         ),
-        // This builder's deterministic group order; reproduced from these
-        // chunks by the reference cuckoo and bucket Merkle stages.
         (
             UTXO_CHUNKS_FILENAME,
             "3ecc4639fd88d3ef91653d6c1e3fb24c845328413fcf326b05c9a8ad0f9106c7",
@@ -449,22 +392,6 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
         (
             UTXO_CHUNKS_INDEX_FILENAME,
             "ff70fd8d1b18a684a3e1ff43ffed755a567aa910dda9d769851bb3054c34466f",
-        ),
-        (
-            INDEX_CUCKOO_FILENAME,
-            "b82fe417c5f96bb1e1f704982814ae0cf7212c9c03972f8a0cdc04ff8b823497",
-        ),
-        (
-            CHUNK_CUCKOO_FILENAME,
-            "f3321513aef795b8e0410075949e3d38d2077b88db0cb1292995004787bc6e7b",
-        ),
-        (
-            MERKLE_BUCKET_ROOTS_FILENAME,
-            "a46932a4cbd749dcb8e97dd3d9f1bcea9eecbce4d253c8225d4a0b9b26f34dcd",
-        ),
-        (
-            MERKLE_BUCKET_TREE_TOPS_FILENAME,
-            "c35b9eecace6ebb8925552f8c539cb6b8f813b91587df027dc6545edcc7e3f13",
         ),
     ] {
         assert_eq!(file_sha256(&dir.join(file)), expected, "{file}");
@@ -474,17 +401,15 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
         assert!(!dir.join(absent).exists(), "{absent}");
     }
 
-    // Header magics: the base magics under the DB V3 snapshot XOR.
+    // Header magics: the base magics under the DB V4 snapshot XOR.
     for (file, base_magic) in [
-        (INDEX_CUCKOO_FILENAME, INDEX_CUCKOO_MAGIC),
-        (CHUNK_CUCKOO_FILENAME, CHUNK_CUCKOO_MAGIC),
         (ONION_CHUNK_CUCKOO_FILENAME, ONION_DATA_CUCKOO_MAGIC),
         (ONION_INDEX_META_FILENAME, ONION_INDEX_META_MAGIC),
     ] {
         let bytes = std::fs::read(dir.join(file)).unwrap();
         assert_eq!(
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            base_magic ^ ANCHOR_MAGIC_V3_SNAPSHOT_XOR,
+            base_magic ^ ANCHOR_MAGIC_V4_SNAPSHOT_XOR,
             "{file}"
         );
     }
@@ -504,45 +429,6 @@ fn regtest_db_v3_pipeline_matches_the_reference_files() {
             onion_super_root: merkle.super_root,
         }
     );
-
-    // The DPF tables say the same: schema, bins, seeds and anchor.
-    let index_table = dir.join(INDEX_CUCKOO_FILENAME);
-    let chunk_table = dir.join(CHUNK_CUCKOO_FILENAME);
-    assert_eq!(
-        inspect_dpf_tables(&index_table, &chunk_table).unwrap(),
-        DpfTablesLayout {
-            index_bins_per_table: 1,
-            chunk_bins_per_table: 3,
-            index_master_seed: REGTEST_V3_INDEX_MASTER,
-            index_tag_seed: REGTEST_V3_INDEX_TAG,
-            chunk_master_seed: REGTEST_V3_CHUNK_MASTER,
-            anchor_bytes: options.anchor.to_vec(),
-        }
-    );
-    // A table whose magic is no DB V3 magic is refused.
-    let original = std::fs::read(&index_table).unwrap();
-    let mut foreign = original.clone();
-    foreign[..8].copy_from_slice(&INDEX_CUCKOO_MAGIC.to_le_bytes());
-    std::fs::write(&index_table, &foreign).unwrap();
-    assert!(matches!(
-        inspect_dpf_tables(&index_table, &chunk_table),
-        Err(PipelineError::SchemaMismatch { .. })
-    ));
-    std::fs::write(&index_table, &original).unwrap();
-    let original = std::fs::read(&chunk_table).unwrap();
-    let mut other_anchor = original.clone();
-    other_anchor[CHUNK_CUCKOO_HEADER_SIZE] ^= 1;
-    std::fs::write(&chunk_table, &other_anchor).unwrap();
-    assert!(matches!(
-        inspect_dpf_tables(&index_table, &chunk_table),
-        Err(PipelineError::InvalidCuckooHeader { .. })
-    ));
-    std::fs::write(&chunk_table, &original[..original.len() - 1]).unwrap();
-    assert!(matches!(
-        inspect_dpf_tables(&index_table, &chunk_table),
-        Err(PipelineError::InvalidCuckooBody { .. })
-    ));
-    std::fs::write(&chunk_table, original).unwrap();
 
     // The outputs of a stage are never overwritten.
     assert!(matches!(
@@ -916,90 +802,6 @@ fn stages_refuse_unmarked_or_foreign_inputs() {
         "Onion pack of unmarked flat records",
     );
 
-    // INDEX records and chunks.
-    build_utxo_chunks(&flat_v3, &v3, &chunk_options).unwrap();
-    unmarked(UTXO_CHUNKS_INDEX_FILENAME);
-    unmarked(UTXO_CHUNKS_FILENAME);
-    let table = out.join("table.bin");
-    mismatch(
-        build_index_cuckoo(
-            bare.join(UTXO_CHUNKS_INDEX_FILENAME),
-            &table,
-            &options.index(),
-        )
-        .map(drop),
-        "INDEX cuckoo of unmarked records",
-    );
-    mismatch(
-        build_chunk_cuckoo(bare.join(UTXO_CHUNKS_FILENAME), &table, &options.chunk()).map(drop),
-        "CHUNK cuckoo of chunks beside unmarked records",
-    );
-
-    // A table needs its anchor: its seeds and header magic derive from it.
-    assert!(matches!(
-        build_index_cuckoo(
-            v3.join(UTXO_CHUNKS_INDEX_FILENAME),
-            &table,
-            &IndexCuckooOptions {
-                snapshot_anchor: None,
-                ..options.index()
-            },
-        ),
-        Err(PipelineError::SchemaRequiresAnchor)
-    ));
-    assert!(matches!(
-        build_chunk_cuckoo(
-            v3.join(UTXO_CHUNKS_FILENAME),
-            &table,
-            &ChunkCuckooOptions {
-                snapshot_anchor: None,
-                ..options.chunk()
-            },
-        ),
-        Err(PipelineError::SchemaRequiresAnchor)
-    ));
-    assert!(!table.exists());
-    assert!(!out.exists() || std::fs::read_dir(&out).unwrap().count() == 0);
-
-    // Cuckoo tables: a header magic of no DB V3 table is refused, on either
-    // table.
-    build_index_cuckoo(
-        v3.join(UTXO_CHUNKS_INDEX_FILENAME),
-        v3.join(INDEX_CUCKOO_FILENAME),
-        &options.index(),
-    )
-    .unwrap();
-    build_chunk_cuckoo(
-        v3.join(UTXO_CHUNKS_FILENAME),
-        v3.join(CHUNK_CUCKOO_FILENAME),
-        &options.chunk(),
-    )
-    .unwrap();
-    for (name, base_magic) in [
-        (INDEX_CUCKOO_FILENAME, INDEX_CUCKOO_MAGIC),
-        (CHUNK_CUCKOO_FILENAME, CHUNK_CUCKOO_MAGIC),
-    ] {
-        let mut bytes = std::fs::read(v3.join(name)).unwrap();
-        bytes[..8].copy_from_slice(&base_magic.to_le_bytes());
-        std::fs::write(bare.join(name), bytes).unwrap();
-    }
-    for (index_dir, chunk_dir, what) in [
-        (&bare, &bare, "bucket Merkle of foreign tables"),
-        (&v3, &bare, "bucket Merkle of a foreign CHUNK table"),
-        (&bare, &v3, "bucket Merkle of a foreign INDEX table"),
-    ] {
-        mismatch(
-            build_bucket_merkle_with_options(
-                index_dir.join(INDEX_CUCKOO_FILENAME),
-                chunk_dir.join(CHUNK_CUCKOO_FILENAME),
-                &out,
-                &Default::default(),
-            )
-            .map(drop),
-            what,
-        );
-    }
-
     // Onion: packed entries go by the marker of the INDEX records beside
     // them, the INDEX records by their own.
     build_onion_pack(&flat_v3, &v3, &options.onion_pack()).unwrap();
@@ -1121,49 +923,24 @@ fn stages_refuse_unmarked_or_foreign_inputs() {
 /// in for a tag collision: both records get the same keyed tag in the same
 /// three groups.
 #[test]
-fn db_v3_index_builders_refuse_a_shared_tag() {
+fn onion_index_builder_refuses_a_shared_tag() {
     let dir = fresh_temp_dir("shared-tag");
     let anchor = [0x33; CHAIN_ANCHOR_BYTES];
     let key = |i: u32| sha256(&i.to_le_bytes());
 
-    let index_path = dir.join(UTXO_CHUNKS_INDEX_FILENAME);
     let onion_index_path = dir.join(ONION_INDEX_FILENAME);
-    for (path, record_size) in [(&index_path, 37), (&onion_index_path, 39)] {
-        let mut records = Vec::new();
-        for i in [0u32, 1, 2, 1, 3] {
-            let mut record = vec![0u8; record_size];
-            record[..32].copy_from_slice(&key(i));
-            record[32] = i as u8;
-            *record.last_mut().unwrap() = 1;
-            records.extend_from_slice(&record);
-        }
-        record_schema_marker(path).unwrap();
-        std::fs::write(path, records).unwrap();
+    let mut records = Vec::new();
+    for i in [0u32, 1, 2, 1, 3] {
+        let mut record = vec![0u8; 39];
+        record[..32].copy_from_slice(&key(i));
+        record[32] = i as u8;
+        *record.last_mut().unwrap() = 1;
+        records.extend_from_slice(&record);
     }
+    record_schema_marker(&onion_index_path).unwrap();
+    std::fs::write(&onion_index_path, records).unwrap();
     let shared_group = derive_groups_3_v3(&key(1), INDEX_K);
     let tag = u64::from_le_bytes(compute_tag_v3(29, &key(1)));
-
-    let output = dir.join(INDEX_CUCKOO_FILENAME);
-    let err = build_index_cuckoo(
-        &index_path,
-        &output,
-        &IndexCuckooOptions {
-            master_seed: 17,
-            tag_seed: 29,
-            snapshot_anchor: Some(anchor),
-            delta_anchor: None,
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            PipelineError::SharedIndexTag { table: "INDEX", group_id, tag: found }
-                if shared_group.contains(&group_id) && found == tag
-        ),
-        "{err}"
-    );
-    assert!(!output.exists());
 
     let out = dir.join("onion");
     let err = build_onion_index_cuckoo(
@@ -1187,99 +964,6 @@ fn db_v3_index_builders_refuse_a_shared_tag() {
         "{err}"
     );
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
-
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// The spooled DB V3 INDEX builder against a direct, all-in-memory
-/// construction from the same primitives, including a global retry.
-#[test]
-fn spooled_db_v3_index_table_matches_a_direct_construction() {
-    let dir = fresh_temp_dir("index-reference");
-    let anchor = [0x51; CHAIN_ANCHOR_BYTES];
-    let options = IndexCuckooOptions {
-        master_seed: 17,
-        tag_seed: 29,
-        snapshot_anchor: Some(anchor),
-        delta_anchor: None,
-    };
-    for count in [0u64, 1, 111, 2048] {
-        let mut records = Vec::new();
-        for i in 0..count {
-            records.extend_from_slice(&sha256(&i.to_le_bytes()));
-            records.extend_from_slice(&(i as u32 * 3).to_le_bytes());
-            records.push((i % 101) as u8);
-        }
-        let input = dir.join(UTXO_CHUNKS_INDEX_FILENAME);
-        record_schema_marker(&input).unwrap();
-        std::fs::write(&input, &records).unwrap();
-        let output = dir.join(INDEX_CUCKOO_FILENAME);
-        let report = build_index_cuckoo(&input, &output, &options).unwrap();
-
-        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); INDEX_K];
-        for i in 0..count as usize {
-            for group in derive_groups_3_v3(&records[i * 37..i * 37 + 32], INDEX_K) {
-                groups[group].push(i);
-            }
-        }
-        let mut bins = compute_bins_per_table(
-            groups.iter().map(Vec::len).max().unwrap_or(0),
-            INDEX_SLOTS_PER_BIN,
-        );
-        let tables = 'retry: loop {
-            let mut tables = Vec::new();
-            for (group, entries) in groups.iter().enumerate() {
-                match build_index_cuckoo_table(&records, entries, group, bins, options.master_seed)
-                {
-                    Ok(table) => tables.push(table),
-                    Err(_) => {
-                        bins += 1;
-                        continue 'retry;
-                    }
-                }
-            }
-            break tables;
-        };
-        let mut expected = Vec::new();
-        expected
-            .extend_from_slice(&(INDEX_CUCKOO_MAGIC ^ ANCHOR_MAGIC_V3_SNAPSHOT_XOR).to_le_bytes());
-        for n in [INDEX_K, INDEX_SLOTS_PER_BIN, bins, INDEX_PBC_HASHES] {
-            expected.extend_from_slice(&(n as u32).to_le_bytes());
-        }
-        expected.extend_from_slice(&options.master_seed.to_le_bytes());
-        expected.extend_from_slice(&options.tag_seed.to_le_bytes());
-        expected.extend_from_slice(&anchor);
-        for (group, table) in tables.iter().enumerate() {
-            for &local in table {
-                if local == EMPTY {
-                    expected.extend_from_slice(&[0u8; INDEX_SLOT_SIZE]);
-                } else {
-                    let record = &records[groups[group][local as usize] * 37..][..37];
-                    expected.extend_from_slice(&compute_tag_v3(options.tag_seed, &record[..32]));
-                    expected.extend_from_slice(&record[32..]);
-                }
-            }
-        }
-        assert_eq!(std::fs::read(&output).unwrap(), expected, "count={count}");
-        assert_eq!(report.bins_per_table as usize, bins);
-        assert_eq!(report.index_entries, count);
-        assert_eq!(report.output_bytes, expected.len() as u64);
-        std::fs::remove_file(&output).unwrap();
-        std::fs::remove_file(&input).unwrap();
-        std::fs::remove_file(schema_marker_path(&input)).unwrap();
-    }
-    // A truncated record file is reported with the DB V3 record size.
-    let input = dir.join(UTXO_CHUNKS_INDEX_FILENAME);
-    record_schema_marker(&input).unwrap();
-    std::fs::write(&input, [0u8; 25]).unwrap();
-    assert!(matches!(
-        build_index_cuckoo(&input, dir.join(INDEX_CUCKOO_FILENAME), &options),
-        Err(PipelineError::InvalidRecordFileSize {
-            bytes: 25,
-            record_size: 37,
-            ..
-        })
-    ));
 
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -303,7 +303,7 @@ fn db_v3_delta_stages_are_marked_and_refuse_unmarked_inputs() {
             .unwrap();
     assert_eq!(report, expected_report);
     assert_eq!(fs::read(&grouped).unwrap(), expected);
-    assert_eq!(fs::read(schema_marker_path(&grouped)).unwrap(), b"3\n");
+    assert_eq!(fs::read(schema_marker_path(&grouped)).unwrap(), b"4\n");
     // A truncated flat file is reported with the DB V3 record size.
     let short = dir.join("short.bin");
     record_schema_marker(&short).unwrap();
@@ -333,7 +333,7 @@ fn db_v3_delta_stages_are_marked_and_refuse_unmarked_inputs() {
         chunk_report.index_file_bytes,
         expected_report.scripts_changed * INDEX_RECORD_SIZE_V3 as u64
     );
-    assert_eq!(fs::read(schema_marker_path(&index)).unwrap(), b"3\n");
+    assert_eq!(fs::read(schema_marker_path(&index)).unwrap(), b"4\n");
     // Every INDEX record is a 32-byte key of the grouped delta, in its order,
     // and its chunks hold that script's delta body, zero padded.
     let index_bytes = fs::read(&index).unwrap();
@@ -378,7 +378,7 @@ fn db_v3_delta_stages_are_marked_and_refuse_unmarked_inputs() {
     );
     assert_eq!(
         fs::read(schema_marker_path(onion.join(ONION_INDEX_FILENAME))).unwrap(),
-        b"3\n"
+        b"4\n"
     );
     let packed = fs::read(onion.join(ONION_PACKED_ENTRIES_FILENAME)).unwrap();
     assert_eq!(packed.len() as u64, pack.onion_entries * entry_size as u64);

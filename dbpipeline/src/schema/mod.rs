@@ -1,9 +1,9 @@
-//! The DB V3 format: key widths, hashing, header magics, schema markers and
+//! The DB V4 format: key widths, hashing, header magics, schema markers and
 //! the fingerprint-tag check.
 //!
-//! DB V3 keys a script by `SHA-256(scriptPubKey)` (32 bytes), tags INDEX
+//! DB V4 keys a script by `SHA-256(scriptPubKey)` (32 bytes), tags INDEX
 //! slots with a keyed SHA-256, and stores the OnionPIR Merkle paths inside
-//! the bins.
+//! the bins (OnionPIR-only, no DPF cuckoo or bucket Merkle tables).
 
 use super::*;
 
@@ -11,17 +11,17 @@ pub const SCRIPT_HASH_SIZE_V3: usize = 32;
 pub const FLAT_UTXO_ENTRY_SIZE_V3: usize = utxosnapshot::FLAT_UTXO_ENTRY_SIZE_V3 as usize;
 pub const INDEX_RECORD_SIZE_V3: usize = SCRIPT_HASH_SIZE_V3 + 4 + 1;
 pub const ONION_INDEX_RECORD_SIZE_V3: usize = SCRIPT_HASH_SIZE_V3 + 4 + 2 + 1;
-/// XOR'd into a base header magic by a DB V3 snapshot / delta table.
-pub const ANCHOR_MAGIC_V3_SNAPSHOT_XOR: u64 = 0x0000_0003_0000_0000;
-pub const ANCHOR_MAGIC_V3_DELTA_XOR: u64 = 0x0000_0004_0000_0000;
-/// Binary Merkle sibling levels stored at the end of every DB V3 OnionPIR
+/// XOR'd into a base header magic by a DB V4 snapshot / delta table.
+pub const ANCHOR_MAGIC_V4_SNAPSHOT_XOR: u64 = 0x0000_0005_0000_0000;
+pub const ANCHOR_MAGIC_V4_DELTA_XOR: u64 = 0x0000_0006_0000_0000;
+/// Binary Merkle sibling levels stored at the end of every DB V4 OnionPIR
 /// INDEX bin and packed entry.
 pub const ONION_IN_BIN_MERKLE_LEVELS: usize = 8;
 pub const ONION_MERKLE_PATH_BYTES: usize = ONION_IN_BIN_MERKLE_LEVELS * MERKLE_HASH_SIZE;
 pub const TAG_V3_DOMAIN: &[u8] = b"BitcoinPIR/tag/v3\0";
 
-/// Content of the `<file>.schema` sidecar of a DB V3 intermediate.
-const SCHEMA_MARKER_V3: &[u8] = b"3\n";
+/// Content of the `<file>.schema` sidecar of a DB V4 intermediate.
+const SCHEMA_MARKER_V4: &[u8] = b"4\n";
 
 /// Partition(1), script key, input ordinal(8), shortened entry(48).
 pub(super) const GROUP_SORT_RECORD_SIZE_V3: usize = 1 + SCRIPT_HASH_SIZE_V3 + 8 + 48;
@@ -35,25 +35,25 @@ pub fn onion_payload_size(entry_size: usize) -> Result<usize, PipelineError> {
         .ok_or(PipelineError::InvalidOnionEntrySize(entry_size))
 }
 
-/// Header magic of an anchored table. A DB V3 table always has an anchor:
+/// Header magic of an anchored table. A DB V4 table always has an anchor:
 /// its seeds and tags are derived from it.
 pub(super) fn magic(
     base_magic: u64,
     anchor: Option<&HeaderAnchorBytes>,
 ) -> Result<u64, PipelineError> {
     match anchor {
-        Some(HeaderAnchorBytes::Snapshot(_)) => Ok(base_magic ^ ANCHOR_MAGIC_V3_SNAPSHOT_XOR),
-        Some(HeaderAnchorBytes::Delta(_)) => Ok(base_magic ^ ANCHOR_MAGIC_V3_DELTA_XOR),
+        Some(HeaderAnchorBytes::Snapshot(_)) => Ok(base_magic ^ ANCHOR_MAGIC_V4_SNAPSHOT_XOR),
+        Some(HeaderAnchorBytes::Delta(_)) => Ok(base_magic ^ ANCHOR_MAGIC_V4_DELTA_XOR),
         None => Err(PipelineError::SchemaRequiresAnchor),
     }
 }
 
-/// Anchor length selected by `magic`, if it is a DB V3 magic of the table
+/// Anchor length selected by `magic`, if it is a DB V4 magic of the table
 /// whose base magic is `base_magic`.
 pub(super) fn anchor_len(magic: u64, base_magic: u64) -> Option<usize> {
     match magic ^ base_magic {
-        ANCHOR_MAGIC_V3_SNAPSHOT_XOR => Some(CHAIN_ANCHOR_BYTES),
-        ANCHOR_MAGIC_V3_DELTA_XOR => Some(DELTA_ANCHOR_BYTES),
+        ANCHOR_MAGIC_V4_SNAPSHOT_XOR => Some(CHAIN_ANCHOR_BYTES),
+        ANCHOR_MAGIC_V4_DELTA_XOR => Some(DELTA_ANCHOR_BYTES),
         _ => None,
     }
 }
@@ -153,28 +153,28 @@ pub fn schema_marker_path(artifact: impl AsRef<Path>) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Check that `artifact` was written by a DB V3 stage.
+/// Check that `artifact` was written by a DB V4 stage.
 pub fn require_schema_marker(artifact: impl AsRef<Path>) -> Result<(), PipelineError> {
     let artifact = artifact.as_ref();
     let path = schema_marker_path(artifact);
     match std::fs::read(&path) {
-        Ok(bytes) if bytes == SCHEMA_MARKER_V3 => Ok(()),
+        Ok(bytes) if bytes == SCHEMA_MARKER_V4 => Ok(()),
         Ok(_) => Err(PipelineError::SchemaMismatch {
             path,
-            reason: "schema marker is not `3`".into(),
+            reason: "schema marker is not `4`".into(),
         }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(PipelineError::SchemaMismatch {
             path: artifact.to_path_buf(),
-            reason: "is not marked DB V3: a stage takes inputs written by a DB V3 stage".into(),
+            reason: "is not marked DB V4: a stage takes inputs written by a DB V4 stage".into(),
         }),
         Err(e) => Err(PipelineError::Io(e)),
     }
 }
 
-/// Mark `artifact` as DB V3. Called before the artifact is renamed into
-/// place, so a DB V3 file is never visible without its marker.
+/// Mark `artifact` as DB V4. Called before the artifact is renamed into
+/// place, so a DB V4 file is never visible without its marker.
 pub fn record_schema_marker(artifact: impl AsRef<Path>) -> Result<(), PipelineError> {
-    std::fs::write(schema_marker_path(artifact), SCHEMA_MARKER_V3)?;
+    std::fs::write(schema_marker_path(artifact), SCHEMA_MARKER_V4)?;
     Ok(())
 }
 

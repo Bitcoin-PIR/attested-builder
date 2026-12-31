@@ -4,7 +4,7 @@
 //! the Bitcoin Core `muhash` of the source UTXO set, and every
 //! build parameter that affects output bytes.
 //!
-//! Production trust is BuildEvidence v3 plus an optional SEV-SNP
+//! Production trust is BuildEvidence v4 plus an optional SEV-SNP
 //! report (see the repo README). The Ed25519 k-of-n wrapper remains
 //! available; BitcoinPIR clients pin evidence hashes rather than a
 //! builder-key quorum. The 2026-06 design note is PLAN.md.
@@ -20,13 +20,13 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-pub mod v3;
-pub use v3::BuildParamsV3;
+pub mod v4;
+pub use v4::BuildParamsV4;
 
 /// Domain-separation prefix for bundle signatures. Versioned: any change
 /// to the payload layout must bump both this tag and `PAYLOAD_VERSION`.
 pub const SIGNING_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/root-bundle/v1\0";
-/// Seed domain of DB V3 (32-byte SHA-256 script keys).
+/// Seed domain of DB V3/V4 (32-byte SHA-256 script keys).
 pub const SEED_TAG_PREFIX_V2: &[u8] = b"BitcoinPIR/seed/v2/";
 
 /// Payload layout version (field of the payload itself).
@@ -559,9 +559,7 @@ mod tests {
     }
 
     fn payload() -> RootBundlePayload {
-        let params_hash =
-            BuildParamsV3::current(565_684, 1_064_454, 3_328, 964_962, 10_452, 38_572)
-                .params_hash();
+        let params_hash = BuildParamsV4::current(3_328, 964_962, 10_452, 38_572).params_hash();
         RootBundlePayload {
             network_magic: [0xf9, 0xbe, 0xb4, 0xd9],
             build_kind: BuildKind::Snapshot,

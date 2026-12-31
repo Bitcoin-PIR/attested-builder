@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate pruned DB V3 snapshot intermediates into a NEW directory and hash-check them."""
+"""Regenerate pruned DB V4 snapshot intermediates into a NEW directory and hash-check them."""
 
 import argparse
 import hashlib
@@ -40,11 +40,11 @@ def rebuild(source, destination, builder, kind="all", snapshot=None):
     names = sorted(ledger) if kind == "all" else list(KINDS[kind])
     if not names or any(name not in ledger for name in names):
         raise ValueError("requested intermediate is not recorded in the pruning ledger")
-    # Only a DB V3 build (db_schema=3 in build.env) is regenerated; its
+    # Only a DB V4 build (db_schema=4 in build.env) is regenerated; its
     # records come back with their schema markers.
     schema = config.get("db_schema")
-    if schema != "3":
-        raise ValueError(f"build.env does not record a DB V3 build (db_schema={schema})")
+    if schema != "4":
+        raise ValueError(f"build.env does not record a DB V4 build (db_schema={schema})")
     # A separate destination also keeps the proof-bound source manifests valid.
     if destination.resolve() == source or source in destination.resolve().parents:
         raise ValueError("rebuild destination must be outside the source build directory")
@@ -75,8 +75,8 @@ def rebuild(source, destination, builder, kind="all", snapshot=None):
                 # Same-filesystem hardlink avoids a second large copy and
                 # refuses to overwrite a file created by another process.
                 marker = work / f"{name}.schema"
-                if marker.read_bytes() != b"3\n":
-                    raise ValueError(f"regenerated intermediate is not marked DB V3: {name}")
+                if marker.read_bytes() != b"4\n":
+                    raise ValueError(f"regenerated intermediate is not marked DB V4: {name}")
                 os.link(marker, destination / marker.name)
                 os.link(work / name, destination / name)
             report = {name: ledger[name] for name in names}

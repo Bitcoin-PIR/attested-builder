@@ -68,30 +68,27 @@ fn onion_payload_leaves_the_merkle_path() {
 fn header_magics_carry_the_anchor_kind() {
     let snapshot = HeaderAnchorBytes::Snapshot([7; CHAIN_ANCHOR_BYTES]);
     let delta = HeaderAnchorBytes::Delta([9; DELTA_ANCHOR_BYTES]);
-    for base in [
-        INDEX_CUCKOO_MAGIC,
-        CHUNK_CUCKOO_MAGIC,
-        ONION_DATA_CUCKOO_MAGIC,
-        ONION_INDEX_META_MAGIC,
-    ] {
-        let v3_snapshot = magic(base, Some(&snapshot)).unwrap();
-        let v3_delta = magic(base, Some(&delta)).unwrap();
-        assert_eq!(v3_snapshot, base ^ 0x0000_0003_0000_0000);
-        assert_eq!(v3_delta, base ^ 0x0000_0004_0000_0000);
+    for base in [ONION_DATA_CUCKOO_MAGIC, ONION_INDEX_META_MAGIC] {
+        let v4_snapshot = magic(base, Some(&snapshot)).unwrap();
+        let v4_delta = magic(base, Some(&delta)).unwrap();
+        assert_eq!(v4_snapshot, base ^ 0x0000_0005_0000_0000);
+        assert_eq!(v4_delta, base ^ 0x0000_0006_0000_0000);
         assert!(matches!(
             magic(base, None),
             Err(PipelineError::SchemaRequiresAnchor)
         ));
 
-        assert_eq!(anchor_len(v3_snapshot, base), Some(CHAIN_ANCHOR_BYTES));
-        assert_eq!(anchor_len(v3_delta, base), Some(DELTA_ANCHOR_BYTES));
-        // The base magic, the anchored magics of other formats (XOR 1, 2)
-        // and unknown ones are no DB V3 magic.
+        assert_eq!(anchor_len(v4_snapshot, base), Some(CHAIN_ANCHOR_BYTES));
+        assert_eq!(anchor_len(v4_delta, base), Some(DELTA_ANCHOR_BYTES));
+        // The base magic, the anchored magics of other formats (XOR 1..=4)
+        // and unknown ones are no DB V4 magic.
         for xor in [
             0,
             0x0000_0001_0000_0000,
             0x0000_0002_0000_0000,
-            0x0000_0005_0000_0000,
+            0x0000_0003_0000_0000,
+            0x0000_0004_0000_0000,
+            0x0000_0007_0000_0000,
         ] {
             assert_eq!(anchor_len(base ^ xor, base), None);
         }
@@ -136,7 +133,7 @@ fn tag_check_refuses_a_shared_or_zero_tag() {
 }
 
 #[test]
-fn markers_bind_a_headerless_file_to_db_v3() {
+fn markers_bind_a_headerless_file_to_db_v4() {
     let dir = fixture("markers");
     let artifact = dir.join("utxo_set.bin");
     std::fs::write(&artifact, [0u8; 80]).unwrap();
@@ -148,13 +145,13 @@ fn markers_bind_a_headerless_file_to_db_v3() {
     // Unmarked: refused.
     let err = require_schema_marker(&artifact).unwrap_err();
     assert!(matches!(err, PipelineError::SchemaMismatch { .. }));
-    assert!(err.to_string().contains("is not marked DB V3"));
+    assert!(err.to_string().contains("is not marked DB V4"));
     refuse_stale_schema_marker(&artifact).unwrap();
 
     record_schema_marker(&artifact).unwrap();
     assert_eq!(
         std::fs::read(schema_marker_path(&artifact)).unwrap(),
-        b"3\n"
+        b"4\n"
     );
     require_schema_marker(&artifact).unwrap();
     assert!(matches!(
@@ -163,9 +160,9 @@ fn markers_bind_a_headerless_file_to_db_v3() {
     ));
 
     // A marker with other content is refused.
-    std::fs::write(schema_marker_path(&artifact), b"2\n").unwrap();
+    std::fs::write(schema_marker_path(&artifact), b"3\n").unwrap();
     let err = require_schema_marker(&artifact).unwrap_err();
-    assert!(err.to_string().contains("schema marker is not `3`"));
+    assert!(err.to_string().contains("schema marker is not `4`"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -249,15 +249,15 @@ mod tests {
             utxo_muhash: [0xcd; 32],
             dust_threshold_sats: dbpipeline::DUST_THRESHOLD_SATS,
             max_utxos_per_spk: dbpipeline::MAX_UTXOS_PER_SPK as u32,
-            params_hash: rootbundle::BuildParamsV3::current(8, 16, 3_328, 1, 1, 1).params_hash(),
+            params_hash: rootbundle::BuildParamsV4::current(3_328, 1, 1, 1).params_hash(),
             issued_at: 1_800_000_000,
             roots: vec![
                 rootbundle::NamedRoot {
-                    label: "file-sha256/batch_pir_cuckoo.bin".into(),
+                    label: "file-sha256/onion_index_meta.bin".into(),
                     root: [0x22; 32],
                 },
                 rootbundle::NamedRoot {
-                    label: "merkle/bucket/super_root".into(),
+                    label: "merkle/onion/super_root".into(),
                     root: [0x11; 32],
                 },
             ],
@@ -294,7 +294,7 @@ mod tests {
         assert!(text.contains("anchor_height=111\n"));
         assert!(text.contains("build_kind=snapshot\n"));
         assert!(text.contains("signature_count=1\n"));
-        assert!(text.contains("root.0.label=file-sha256/batch_pir_cuckoo.bin\n"));
+        assert!(text.contains("root.0.label=file-sha256/onion_index_meta.bin\n"));
         assert!(text.contains("attestation_evidence=not_included\n"));
 
         fs::remove_dir_all(dir).unwrap();

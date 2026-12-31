@@ -1,14 +1,14 @@
-//! The `--schema-v3` flag and the DB V3 seeds of a chain or delta anchor.
+//! The `--schema-v4` flag and the DB V4 seeds of a chain or delta anchor.
 //!
-//! Every stage builds DB V3. The stage subcommands accept `--schema-v3` and
-//! ignore it, so callers that pass it keep working; other subcommands refuse
-//! it.
+//! Every stage builds DB V4 (OnionPIR-only). The stage subcommands accept
+//! `--schema-v4` and ignore it, so callers that pass it keep working; other
+//! subcommands refuse it.
 
 use rootbundle::seed_domain;
 
-pub const SCHEMA_V3_FLAG: &str = "--schema-v3";
+pub const SCHEMA_V4_FLAG: &str = "--schema-v4";
 
-/// Subcommands that accept `--schema-v3`.
+/// Subcommands that accept `--schema-v4`.
 const SCHEMA_COMMANDS: &[&str] = &[
     "materialize-utxo-set",
     "build-utxo-chunks",
@@ -19,12 +19,9 @@ const SCHEMA_COMMANDS: &[&str] = &[
     "build-onion-data-cuckoo",
     "build-onion-index-cuckoo",
     "build-onion-merkle",
-    "build-index-cuckoo",
-    "build-chunk-cuckoo",
-    "build-bucket-merkle",
 ];
 
-/// Remove `--schema-v3` from the arguments of a subcommand that accepts it.
+/// Remove `--schema-v4` from the arguments of a subcommand that accepts it.
 /// The flag may stand anywhere after the subcommand. `Err` names a
 /// subcommand that does not take it.
 pub fn take_schema_flag(args: &mut Vec<String>) -> Result<(), String> {
@@ -32,7 +29,7 @@ pub fn take_schema_flag(args: &mut Vec<String>) -> Result<(), String> {
     let mut position = 0;
     args.retain(|arg| {
         position += 1;
-        position <= 2 || arg != SCHEMA_V3_FLAG
+        position <= 2 || arg != SCHEMA_V4_FLAG
     });
     if args.len() == before {
         return Ok(());
@@ -41,7 +38,7 @@ pub fn take_schema_flag(args: &mut Vec<String>) -> Result<(), String> {
     if SCHEMA_COMMANDS.contains(&command) {
         Ok(())
     } else {
-        Err(format!("{command} does not take {SCHEMA_V3_FLAG}"))
+        Err(format!("{command} does not take {SCHEMA_V4_FLAG}"))
     }
 }
 
@@ -93,7 +90,7 @@ mod tests {
     fn schema_flag_is_accepted_and_dropped_at_any_position_of_a_stage() {
         for position in 2..=4 {
             let mut argv = args(&["bin", "build-utxo-chunks", "in.bin", "out"]);
-            argv.insert(position, SCHEMA_V3_FLAG.into());
+            argv.insert(position, SCHEMA_V4_FLAG.into());
             assert_eq!(take_schema_flag(&mut argv), Ok(()));
             assert_eq!(argv, args(&["bin", "build-utxo-chunks", "in.bin", "out"]));
         }
@@ -101,7 +98,7 @@ mod tests {
         assert_eq!(take_schema_flag(&mut argv), Ok(()));
         assert_eq!(argv.len(), 4);
         for command in SCHEMA_COMMANDS {
-            let mut argv = args(&["bin", command, "x", SCHEMA_V3_FLAG]);
+            let mut argv = args(&["bin", command, "x", SCHEMA_V4_FLAG]);
             assert_eq!(take_schema_flag(&mut argv), Ok(()), "{command}");
             assert_eq!(argv, args(&["bin", command, "x"]));
         }
@@ -111,16 +108,16 @@ mod tests {
     fn schema_flag_is_refused_by_commands_without_a_schema() {
         for command in [
             "verify-snapshot",
-            "build-root-bundle-payload-v3",
-            "write-build-evidence-v3",
+            "build-root-bundle-payload-v4",
+            "write-build-evidence-v4",
         ] {
-            let mut argv = args(&["bin", command, "snap.dat", SCHEMA_V3_FLAG, "00"]);
+            let mut argv = args(&["bin", command, "snap.dat", SCHEMA_V4_FLAG, "00"]);
             assert!(take_schema_flag(&mut argv)
                 .unwrap_err()
-                .contains(&format!("{command} does not take --schema-v3")));
+                .contains(&format!("{command} does not take --schema-v4")));
         }
         // Not a flag in the subcommand position.
-        let mut argv = args(&["bin", SCHEMA_V3_FLAG]);
+        let mut argv = args(&["bin", SCHEMA_V4_FLAG]);
         assert_eq!(take_schema_flag(&mut argv), Ok(()));
         assert_eq!(argv.len(), 2);
     }

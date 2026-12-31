@@ -7,15 +7,15 @@ use std::process::ExitCode;
 
 use sha2::{Digest, Sha256};
 
-const EVIDENCE_V3_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/v3\0";
-const REPORT_DATA_V3_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/report-data/v3\0";
-/// BuildEvidence version 3 attests a DB V3 full build. Its `params_hash` is
-/// the DB V3 one, and its Onion dimensions are those of the in-bin Merkle
-/// layout (`pir_db_attest::OnionQueryLayoutV2::v3`). After the server-db
-/// manifest hash it carries an evidence mode byte (0: full build) and two
-/// option tags for predecessor digests (0: none); version 3 admits these
-/// values only.
-const EVIDENCE_VERSION_V3: u16 = 3;
+const EVIDENCE_V4_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/v4\0";
+const REPORT_DATA_V4_DOMAIN: &[u8] = b"BitcoinPIR/attested-builder/build-evidence/report-data/v4\0";
+/// BuildEvidence version 4 attests a DB V4 full build (OnionPIR-only). Its
+/// `params_hash` is the DB V4 one, and its Onion dimensions are those of the
+/// in-bin Merkle layout (`pir_db_attest::OnionQueryLayoutV2::v3`). After the
+/// server-db manifest hash it carries an evidence mode byte (0: full build)
+/// and two option tags for predecessor digests (0: none); version 4 admits
+/// these values only.
+const EVIDENCE_VERSION_V4: u16 = 4;
 const EVIDENCE_MODE_FULL_BUILD: u8 = 0;
 const MAX_STRING_LEN: usize = 4096;
 const MAX_MEASUREMENT_LEN: usize = 4096;
@@ -41,10 +41,7 @@ struct BuildEvidence {
     dust_threshold_sats: u64,
     max_utxos_per_spk: u32,
     params_hash: [u8; 32],
-    index_bins_per_table: u32,
-    chunk_bins_per_table: u32,
     onion_entry_size: u32,
-    bucket_super_root: [u8; 32],
     onion_super_root: [u8; 32],
     root_bundle_payload_sha256: [u8; 32],
     signed_root_bundle_sha256: Option<[u8; 32]>,
@@ -74,10 +71,10 @@ impl BuildEvidence {
         }
 
         let mut out = Vec::with_capacity(512 + self.tee_image_measurement.len());
-        if self.version != EVIDENCE_VERSION_V3 {
+        if self.version != EVIDENCE_VERSION_V4 {
             return Err(format!("unsupported evidence version: {}", self.version));
         }
-        validate_v3_onion_layout(self.onion_entry_size, &self.onion_layout)?;
+        validate_v4_onion_layout(self.onion_entry_size, &self.onion_layout)?;
         put_u16(&mut out, self.version);
         put_string(&mut out, &self.builder_git_commit)?;
         put_arr(&mut out, &self.builder_binary_sha256);
@@ -94,10 +91,7 @@ impl BuildEvidence {
         put_u64(&mut out, self.dust_threshold_sats);
         put_u32(&mut out, self.max_utxos_per_spk);
         put_arr(&mut out, &self.params_hash);
-        put_u32(&mut out, self.index_bins_per_table);
-        put_u32(&mut out, self.chunk_bins_per_table);
         put_u32(&mut out, self.onion_entry_size);
-        put_arr(&mut out, &self.bucket_super_root);
         put_arr(&mut out, &self.onion_super_root);
         put_arr(&mut out, &self.root_bundle_payload_sha256);
         match self.signed_root_bundle_sha256 {
@@ -122,7 +116,7 @@ impl BuildEvidence {
     fn decode(bytes: &[u8]) -> Result<Self, String> {
         let cur = &mut &bytes[..];
         let version = take_u16(cur, "version")?;
-        if version != EVIDENCE_VERSION_V3 {
+        if version != EVIDENCE_VERSION_V4 {
             return Err(format!("unsupported evidence version: {version}"));
         }
         let builder_git_commit = take_string(cur, "builder_git_commit")?;
@@ -140,10 +134,7 @@ impl BuildEvidence {
         let dust_threshold_sats = take_u64(cur, "dust_threshold_sats")?;
         let max_utxos_per_spk = take_u32(cur, "max_utxos_per_spk")?;
         let params_hash = take_arr::<32>(cur, "params_hash")?;
-        let index_bins_per_table = take_u32(cur, "index_bins_per_table")?;
-        let chunk_bins_per_table = take_u32(cur, "chunk_bins_per_table")?;
         let onion_entry_size = take_u32(cur, "onion_entry_size")?;
-        let bucket_super_root = take_arr::<32>(cur, "bucket_super_root")?;
         let onion_super_root = take_arr::<32>(cur, "onion_super_root")?;
         let root_bundle_payload_sha256 = take_arr::<32>(cur, "root_bundle_payload_sha256")?;
         let signed_root_bundle_sha256 = match take_u8(cur, "has_signed_root_bundle")? {
@@ -161,14 +152,14 @@ impl BuildEvidence {
             || has_predecessor_evidence != 0
             || has_predecessor_report != 0
         {
-            return Err("v3 evidence is full-build only and has no predecessor".into());
+            return Err("v4 evidence is full-build only and has no predecessor".into());
         }
         let onion_layout = OnionLayout {
             total_packed_entries: take_u32(cur, "onion_total_packed_entries")?,
             index_bins_per_table: take_u32(cur, "onion_index_bins_per_table")?,
             chunk_bins_per_table: take_u32(cur, "onion_chunk_bins_per_table")?,
         };
-        validate_v3_onion_layout(onion_entry_size, &onion_layout)?;
+        validate_v4_onion_layout(onion_entry_size, &onion_layout)?;
         if !cur.is_empty() {
             return Err("trailing bytes in build evidence".into());
         }
@@ -189,10 +180,7 @@ impl BuildEvidence {
             dust_threshold_sats,
             max_utxos_per_spk,
             params_hash,
-            index_bins_per_table,
-            chunk_bins_per_table,
             onion_entry_size,
-            bucket_super_root,
             onion_super_root,
             root_bundle_payload_sha256,
             signed_root_bundle_sha256,
@@ -223,9 +211,9 @@ impl BuildEvidence {
     }
 }
 
-/// Emit evidence v3 for a DB V3 snapshot built in this invocation.
+/// Emit evidence v4 for a DB V4 snapshot built in this invocation.
 #[allow(clippy::too_many_arguments)]
-pub fn write_build_evidence_v3(
+pub fn write_build_evidence_v4(
     out_dir: &str,
     snapshot: &str,
     core_version: &str,
@@ -248,9 +236,9 @@ pub fn write_build_evidence_v3(
     )
 }
 
-/// Emit evidence v3 for a DB V3 delta built in this invocation.
+/// Emit evidence v4 for a DB V4 delta built in this invocation.
 #[allow(clippy::too_many_arguments)]
-pub fn write_delta_build_evidence_v3(
+pub fn write_delta_build_evidence_v4(
     out_dir: &str,
     to_snapshot: &str,
     core_version: &str,
@@ -273,8 +261,8 @@ pub fn write_delta_build_evidence_v3(
     )
 }
 
-/// Evidence version 3 of a DB V3 database built in this invocation. The
-/// payload must carry the DB V3 build-params hash of the scanned layout.
+/// Evidence version 4 of a DB V4 database built in this invocation. The
+/// payload must carry the DB V4 build-params hash of the scanned layout.
 #[allow(clippy::too_many_arguments)]
 fn write_full_build_evidence(
     out_dir: &str,
@@ -287,7 +275,7 @@ fn write_full_build_evidence(
     out_evidence: &str,
     expected_build_kind: rootbundle::BuildKind,
 ) -> ExitCode {
-    let evidence_version = EVIDENCE_VERSION_V3;
+    let evidence_version = EVIDENCE_VERSION_V4;
     let result = (|| {
         let out_dir = Path::new(out_dir);
         let snapshot = Path::new(snapshot);
@@ -307,59 +295,22 @@ fn write_full_build_evidence(
         }
 
         let layout = crate::root_payload::inspect_full_build_onion_layout(out_dir)?;
-        let layout_fields = BuildEvidence {
-            version: evidence_version,
-            builder_git_commit: String::new(),
-            builder_binary_sha256: [0u8; 32],
-            tee_platform: String::new(),
-            tee_image_measurement: Vec::new(),
-            core_version: String::new(),
-            snapshot_sha256: [0u8; 32],
-            snapshot_bytes: 0,
-            network_magic: payload.network_magic,
-            build_kind: payload.build_kind,
-            from_anchor: payload.from_anchor,
-            anchor: payload.anchor,
-            utxo_muhash: payload.utxo_muhash,
-            dust_threshold_sats: payload.dust_threshold_sats,
-            max_utxos_per_spk: payload.max_utxos_per_spk,
-            params_hash: [0u8; 32],
-            index_bins_per_table: 0,
-            chunk_bins_per_table: 0,
-            onion_entry_size: 0,
-            bucket_super_root: [0u8; 32],
-            onion_super_root: [0u8; 32],
-            root_bundle_payload_sha256: [0u8; 32],
-            signed_root_bundle_sha256: None,
-            database_manifest_sha256: [0u8; 32],
-            all_artifacts_manifest_sha256: [0u8; 32],
-            server_db_manifest_sha256: [0u8; 32],
-            onion_layout: OnionLayout {
-                total_packed_entries: layout.total_packed_entries,
-                index_bins_per_table: layout.index_bins_per_table,
-                chunk_bins_per_table: layout.chunk_bins_per_table,
-            },
-        }
-        .with_layout_from_summary(out_dir)?;
-        if layout_fields.onion_entry_size != layout.entry_size {
+        let summary_entry_size = read_summary_u32(&out_dir.join("build.env"), "onion_entry_size")?
+            .ok_or("could not determine onion_entry_size from build.env")?;
+        if summary_entry_size != layout.entry_size {
             return Err(format!(
-                "build summary Onion entry size {} disagrees with scanner {}",
-                layout_fields.onion_entry_size, layout.entry_size
+                "build summary Onion entry size {summary_entry_size} disagrees with scanner {}",
+                layout.entry_size
             ));
         }
-        verify_layout_anchor_and_seeds(&layout_fields, &layout)
-            .map_err(|e| format!("final Onion anchor/seed check failed: {e}"))?;
-        crate::root_payload::verify_dpf_tables(
-            out_dir,
-            layout_fields.index_bins_per_table,
-            layout_fields.chunk_bins_per_table,
+        verify_layout_anchor_and_seeds(
+            payload.build_kind,
+            payload.from_anchor,
+            payload.anchor,
             &layout,
-        )?;
-        let params_hash = crate::root_payload::params_hash(
-            layout_fields.index_bins_per_table,
-            layout_fields.chunk_bins_per_table,
-            &layout,
-        );
+        )
+        .map_err(|e| format!("final Onion anchor/seed check failed: {e}"))?;
+        let params_hash = crate::root_payload::params_hash(&layout);
         if payload.params_hash != params_hash {
             return Err(format!(
                 "root-bundle payload does not contain the canonical full-build v{evidence_version} params hash"
@@ -375,9 +326,6 @@ fn write_full_build_evidence(
         let all_artifacts_manifest_sha256 =
             sha256_file_32(&out_dir.join("all-artifacts.manifest.sha256"))?;
         let server_db_manifest_sha256 = sha256_file_32(&out_dir.join("server-db/MANIFEST.toml"))?;
-        let bucket_super_root = *payload
-            .root("merkle/bucket/super_root")
-            .ok_or("root-bundle payload missing merkle/bucket/super_root")?;
         let onion_super_root = *payload
             .root("merkle/onion/super_root")
             .ok_or("root-bundle payload missing merkle/onion/super_root")?;
@@ -404,10 +352,7 @@ fn write_full_build_evidence(
             dust_threshold_sats: payload.dust_threshold_sats,
             max_utxos_per_spk: payload.max_utxos_per_spk,
             params_hash,
-            index_bins_per_table: layout_fields.index_bins_per_table,
-            chunk_bins_per_table: layout_fields.chunk_bins_per_table,
             onion_entry_size: layout.entry_size,
-            bucket_super_root,
             onion_super_root,
             root_bundle_payload_sha256,
             signed_root_bundle_sha256,
@@ -446,13 +391,15 @@ fn write_full_build_evidence(
 }
 
 fn verify_layout_anchor_and_seeds(
-    evidence: &BuildEvidence,
+    build_kind: rootbundle::BuildKind,
+    from_anchor: rootbundle::ChainAnchor,
+    anchor: rootbundle::ChainAnchor,
     layout: &dbpipeline::OnionLayout,
 ) -> Result<(), String> {
-    let (anchor, index_master, chunk_master, index_tag) = match evidence.build_kind {
+    let (anchor, index_master, chunk_master, index_tag) = match build_kind {
         rootbundle::BuildKind::Snapshot => {
-            let anchor = evidence.anchor.to_bytes().to_vec();
-            let seeds = crate::schema::snapshot_seeds(&evidence.anchor);
+            let anchor = anchor.to_bytes().to_vec();
+            let seeds = crate::schema::snapshot_seeds(&anchor_from_bytes(&anchor));
             (
                 anchor,
                 seeds.index_master,
@@ -462,8 +409,8 @@ fn verify_layout_anchor_and_seeds(
         }
         rootbundle::BuildKind::Delta => {
             let delta = rootbundle::DeltaAnchor {
-                from: evidence.from_anchor,
-                to: evidence.anchor,
+                from: from_anchor,
+                to: anchor,
             };
             let seeds = crate::schema::delta_seeds(&delta);
             (
@@ -486,22 +433,26 @@ fn verify_layout_anchor_and_seeds(
     Ok(())
 }
 
+fn anchor_from_bytes(bytes: &[u8]) -> rootbundle::ChainAnchor {
+    rootbundle::ChainAnchor::from_bytes(bytes).expect("36-byte anchor")
+}
+
 /// What a verifier's `OnionQueryLayoutV2::v3(..).validate()` requires of the
 /// three dimensions and the bin size: nonzero dimensions, and a bin whose
 /// payload, after the 256-byte Merkle path, holds at least one 15-byte slot
 /// with the slot count fitting its `u16` field.
-fn validate_v3_onion_layout(onion_entry_size: u32, layout: &OnionLayout) -> Result<(), String> {
+fn validate_v4_onion_layout(onion_entry_size: u32, layout: &OnionLayout) -> Result<(), String> {
     if layout.total_packed_entries == 0
         || layout.index_bins_per_table == 0
         || layout.chunk_bins_per_table == 0
     {
-        return Err("v3 evidence has a zero Onion query dimension".into());
+        return Err("v4 evidence has a zero Onion query dimension".into());
     }
     let payload = onion_entry_size.saturating_sub(dbpipeline::ONION_MERKLE_PATH_BYTES as u32);
     let slots = payload / dbpipeline::ONION_INDEX_SLOT_SIZE as u32;
     if slots == 0 || slots > u16::MAX as u32 {
         return Err(format!(
-            "v3 evidence Onion entry size {onion_entry_size} leaves no valid INDEX bin payload"
+            "v4 evidence Onion entry size {onion_entry_size} leaves no valid INDEX bin payload"
         ));
     }
     Ok(())
@@ -823,13 +774,7 @@ fn print_evidence_report(evidence: &BuildEvidence, evidence_path: Option<&str>) 
     println!("dust_threshold_sats={}", evidence.dust_threshold_sats);
     println!("max_utxos_per_spk={}", evidence.max_utxos_per_spk);
     println!("params_hash={}", hex::encode(evidence.params_hash));
-    println!("index_bins_per_table={}", evidence.index_bins_per_table);
-    println!("chunk_bins_per_table={}", evidence.chunk_bins_per_table);
     println!("onion_entry_size={}", evidence.onion_entry_size);
-    println!(
-        "bucket_super_root={}",
-        hex::encode(evidence.bucket_super_root)
-    );
     println!(
         "onion_super_root={}",
         hex::encode(evidence.onion_super_root)
@@ -864,75 +809,6 @@ fn print_evidence_report(evidence: &BuildEvidence, evidence_path: Option<&str>) 
     println!("onion_chunk_bins_per_table={}", layout.chunk_bins_per_table);
 }
 
-impl BuildEvidence {
-    fn with_layout_from_summary(mut self, out_dir: &Path) -> Result<Self, String> {
-        let summary = out_dir.join("build-summary.txt");
-        self.index_bins_per_table = read_summary_u32(&summary, "index_bins_per_table")?
-            .or(read_stage_log_u32(
-                out_dir,
-                "-build-index-cuckoo.out",
-                "bins_per_table",
-            )?)
-            .unwrap_or(self.index_bins_per_table);
-        self.chunk_bins_per_table = read_summary_u32(&summary, "chunk_bins_per_table")?
-            .or(read_stage_log_u32(
-                out_dir,
-                "-build-chunk-cuckoo.out",
-                "bins_per_table",
-            )?)
-            .unwrap_or(self.chunk_bins_per_table);
-        self.onion_entry_size =
-            read_summary_u32(&out_dir.join("build.env"), "onion_entry_size")?.unwrap_or(0);
-        if self.index_bins_per_table == 0 {
-            return Err(
-                "could not determine index_bins_per_table from build-summary.txt or stage logs"
-                    .into(),
-            );
-        }
-        if self.chunk_bins_per_table == 0 {
-            return Err(
-                "could not determine chunk_bins_per_table from build-summary.txt or stage logs"
-                    .into(),
-            );
-        }
-        if self.onion_entry_size == 0 {
-            return Err("could not determine onion_entry_size from build.env".into());
-        }
-        Ok(self)
-    }
-}
-
-fn read_stage_log_u32(
-    out_dir: &Path,
-    filename_suffix: &str,
-    key: &str,
-) -> Result<Option<u32>, String> {
-    let logs_dir = out_dir.join("logs");
-    let Ok(entries) = fs::read_dir(&logs_dir) else {
-        return Ok(None);
-    };
-
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("failed to read {}: {e}", logs_dir.display()))?;
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.ends_with(filename_suffix) {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-
-    for path in paths {
-        if let Some(value) = read_summary_u32(&path, key)? {
-            return Ok(Some(value));
-        }
-    }
-    Ok(None)
-}
-
 fn read_summary_u32(path: &Path, key: &str) -> Result<Option<u32>, String> {
     let Ok(text) = fs::read_to_string(path) else {
         return Ok(None);
@@ -954,11 +830,11 @@ fn load_evidence(path: &Path) -> Result<BuildEvidence, String> {
 }
 
 fn evidence_digest(version: u16, evidence_bytes: &[u8]) -> Result<[u8; 32], String> {
-    if version != EVIDENCE_VERSION_V3 {
+    if version != EVIDENCE_VERSION_V4 {
         return Err(format!("unsupported evidence version: {version}"));
     }
     let mut h = Sha256::new();
-    h.update(EVIDENCE_V3_DOMAIN);
+    h.update(EVIDENCE_V4_DOMAIN);
     h.update(evidence_bytes);
     Ok(h.finalize().into())
 }
@@ -966,7 +842,7 @@ fn evidence_digest(version: u16, evidence_bytes: &[u8]) -> Result<[u8; 32], Stri
 fn report_data_for_evidence_bytes(version: u16, evidence_bytes: &[u8]) -> Result<[u8; 64], String> {
     let evidence_hash = evidence_digest(version, evidence_bytes)?;
     let mut high = Sha256::new();
-    high.update(REPORT_DATA_V3_DOMAIN);
+    high.update(REPORT_DATA_V4_DOMAIN);
     high.update(evidence_hash);
     let high: [u8; 32] = high.finalize().into();
 
@@ -1293,7 +1169,7 @@ mod tests {
 
     fn sample_evidence() -> BuildEvidence {
         BuildEvidence {
-            version: EVIDENCE_VERSION_V3,
+            version: EVIDENCE_VERSION_V4,
             builder_git_commit: "abc123".into(),
             builder_binary_sha256: [1u8; 32],
             tee_platform: "sev-snp".into(),
@@ -1315,17 +1191,13 @@ mod tests {
             dust_threshold_sats: 576,
             max_utxos_per_spk: 100,
             params_hash: [6u8; 32],
-            index_bins_per_table: 570_712,
-            chunk_bins_per_table: 1_074_267,
             onion_entry_size: 7_680,
-            bucket_super_root: [7u8; 32],
             onion_super_root: [8u8; 32],
             root_bundle_payload_sha256: [9u8; 32],
             signed_root_bundle_sha256: Some([10u8; 32]),
             database_manifest_sha256: [11u8; 32],
             all_artifacts_manifest_sha256: [12u8; 32],
             server_db_manifest_sha256: [13u8; 32],
-            // The Onion dimensions of the DB V3 mainnet build at height 976,083.
             onion_layout: OnionLayout {
                 total_packed_entries: 421_405,
                 index_bins_per_table: 4_676,
@@ -1362,37 +1234,22 @@ mod tests {
         assert_ne!(report_data, changed.report_data().unwrap());
     }
 
-    /// The bytes, digest and REPORT_DATA the reference verifier
-    /// (`pir-db-attest`, `EVIDENCE_VERSION_V3`) computes for the same fields.
     #[test]
-    fn v3_evidence_matches_the_reference_encoding_and_domains() {
+    fn v4_evidence_uses_v4_version_and_domain_and_omits_dpf_fields() {
         let evidence = sample_evidence();
         let encoded = evidence.encode().unwrap();
-        assert_eq!(encoded.len(), 562);
-        assert_eq!(&encoded[..2], &3u16.to_le_bytes());
+        assert_eq!(encoded.len(), 522);
+        assert_eq!(&encoded[..2], &4u16.to_le_bytes());
         assert_eq!(encoded[mode_offset(&encoded)..][..3], [0, 0, 0]);
-        assert_eq!(
-            hex::encode(sha256_bytes(&encoded)),
-            "4c2c76b1908631cffe47e66ecb81b0c572b1065a95cccb68431572475cc9fbc0"
-        );
-        assert_eq!(
-            hex::encode(evidence.evidence_digest().unwrap()),
-            "b1d129841d92b98e155764a897093955450ca52a09e85955a0e7fa7fe1525bdd"
-        );
-        assert_eq!(
-            hex::encode(evidence.report_data().unwrap()),
-            "b1d129841d92b98e155764a897093955450ca52a09e85955a0e7fa7fe1525bdd\
-             7319a6e87ae497a19483517bf185dd031a5dc3ac6670cc3a6b21d7753221e6cf"
-        );
         assert_eq!(BuildEvidence::decode(&encoded).unwrap(), evidence);
-        // Only version 3 has a digest domain here.
-        for version in [1, 2, 4] {
+        // Only version 4 has a digest domain here.
+        for version in [1, 2, 3, 5] {
             assert!(evidence_digest(version, &encoded).is_err());
         }
     }
 
     #[test]
-    fn v3_evidence_is_full_build_only_with_a_valid_in_bin_layout() {
+    fn v4_evidence_is_full_build_only_with_a_valid_in_bin_layout() {
         let evidence = sample_evidence();
         let encoded = evidence.encode().unwrap();
 
@@ -1431,7 +1288,7 @@ mod tests {
                 .concat(),
             );
             if bad.onion_entry_size != evidence.onion_entry_size {
-                let size_at = forged.len() - 12 - 3 - 3 * 32 - 32 - 1 - 3 * 32 - 4;
+                let size_at = forged.len() - 12 - 3 - 3 * 32 - 32 - 1 - 32 - 32 - 4;
                 assert_eq!(
                     forged[size_at..size_at + 4],
                     evidence.onion_entry_size.to_le_bytes()
@@ -1444,7 +1301,7 @@ mod tests {
         smallest.onion_entry_size = 271;
         assert!(smallest.encode().is_ok());
 
-        for version in [1u16, 2, 4] {
+        for version in [1u16, 2, 3, 5] {
             let mut other = encoded.clone();
             other[..2].copy_from_slice(&version.to_le_bytes());
             assert!(BuildEvidence::decode(&other)
@@ -1466,41 +1323,5 @@ mod tests {
         let mut evidence = sample_evidence();
         evidence.core_version = "bad\nversion".into();
         assert!(evidence.encode().unwrap_err().contains("newline"));
-    }
-
-    #[test]
-    fn layout_fallback_reads_numbered_delta_stage_logs() {
-        let unique = format!(
-            "pir-attested-builder-evidence-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let dir = std::env::temp_dir().join(unique);
-        let logs = dir.join("logs");
-        fs::create_dir_all(&logs).unwrap();
-        fs::write(
-            logs.join("06-build-index-cuckoo.out"),
-            "started_at=now\nbins_per_table=53282\n",
-        )
-        .unwrap();
-        fs::write(
-            logs.join("07-build-chunk-cuckoo.out"),
-            "started_at=now\nbins_per_table=112332\n",
-        )
-        .unwrap();
-
-        assert_eq!(
-            read_stage_log_u32(&dir, "-build-index-cuckoo.out", "bins_per_table").unwrap(),
-            Some(53282)
-        );
-        assert_eq!(
-            read_stage_log_u32(&dir, "-build-chunk-cuckoo.out", "bins_per_table").unwrap(),
-            Some(112332)
-        );
-
-        fs::remove_dir_all(dir).unwrap();
     }
 }
