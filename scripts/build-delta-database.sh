@@ -67,10 +67,6 @@ hash_one() {
     fi
 }
 
-zero_hash() {
-    printf '0000000000000000000000000000000000000000000000000000000000000000'
-}
-
 file_bytes() {
     local path=$1 size
     [[ "$path" == -* ]] && path="./$path"
@@ -260,14 +256,7 @@ write_server_db_manifest() {
         printf 'kind = "delta"\n\n'
         printf '[files]\n'
         while IFS= read -r rel; do
-            case "$rel" in
-                *_cuckoo.bin)
-                    printf '"%s" = "%s"\n' "$rel" "$(zero_hash)"
-                    ;;
-                *)
-                    printf '"%s" = "%s"\n' "$rel" "$(hash_one "$dir/$rel")"
-                    ;;
-            esac
+            printf '"%s" = "%s"\n' "$rel" "$(hash_one "$dir/$rel")"
         done < "$files_list"
     } > "$tmp"
     mv -f "$tmp" "$out"

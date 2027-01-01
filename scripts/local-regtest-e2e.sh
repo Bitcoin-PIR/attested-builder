@@ -44,11 +44,11 @@ case "$ONION_ENTRY_SIZE" in
         EXPECTED_PARAMS_HASH=${EXPECTED_PARAMS_HASH:-"b0ea512864451f95638a8ae2977ce406b30c7893401c34a627d9bc08ed5334c7"}
         EXPECTED_PAYLOAD_SHA256=${EXPECTED_PAYLOAD_SHA256:-"b4ef9ded72410b4adcfbe1f0560ebf68680027ccebecd4c90410f6682360f15b"}
         EXPECTED_BUNDLE_SHA256=${EXPECTED_BUNDLE_SHA256:-"8c54a1b0764ba88f7b0b0bba85158cee7c0547f9bdc4224dcc4d9814a1490a1f"}
-        EXPECTED_SERVER_DB_MANIFEST_SHA256=${EXPECTED_SERVER_DB_MANIFEST_SHA256:-"b8237b44a7f7502a6ae135e25bad370808b92917738d987799fe1a670b388edb"}
+        EXPECTED_SERVER_DB_MANIFEST_SHA256=${EXPECTED_SERVER_DB_MANIFEST_SHA256:-"27d83b26a779c2f0fbb532aaa4574efd973b3ae32f5dee5abaf43d11f65a6627"}
         EXPECTED_DELTA_ONION_ROOT=${EXPECTED_DELTA_ONION_ROOT:-"b24dc405a1747fc2ddf6192d68d0af10038bdb10e46b99892b293232dcf57e36"}
         EXPECTED_DELTA_PARAMS_HASH=${EXPECTED_DELTA_PARAMS_HASH:-"b0ea512864451f95638a8ae2977ce406b30c7893401c34a627d9bc08ed5334c7"}
         EXPECTED_DELTA_PAYLOAD_SHA256=${EXPECTED_DELTA_PAYLOAD_SHA256:-"7d04adf713abd854a0b447e82dbef2c35434676afeea1edb74cf061da741e6e3"}
-        EXPECTED_DELTA_SERVER_DB_MANIFEST_SHA256=${EXPECTED_DELTA_SERVER_DB_MANIFEST_SHA256:-"876f6331bfdcb51c1a2aebd1bcd16747658d0f14d9b21a8b3bfbd2429a557e6b"}
+        EXPECTED_DELTA_SERVER_DB_MANIFEST_SHA256=${EXPECTED_DELTA_SERVER_DB_MANIFEST_SHA256:-"5714881995267906e9660158041150ac5ae89342d479da56fe66e4f387c85a6c"}
         PIN_FILES=1
         ;;
     *)
@@ -300,10 +300,7 @@ done
     fail "server-db does not hold exactly the DB V4 files: $(cd "$V4_DIR/server-db" && ls | tr '\n' ' ')"
 while read -r rel; do
     cmp -s "$V4_DIR/$rel" "$V4_DIR/server-db/$rel" || fail "server-db copy differs from the build output: $rel"
-    case "$rel" in
-        *_cuckoo.bin) expected_entry='0000000000000000000000000000000000000000000000000000000000000000' ;;
-        *) expected_entry=$(hash_one "$V4_DIR/server-db/$rel") ;;
-    esac
+    expected_entry=$(hash_one "$V4_DIR/server-db/$rel")
     grep -qx "\"$rel\" = \"$expected_entry\"" "$V4_DIR/server-db/MANIFEST.toml" ||
         fail "server-db manifest does not list $rel"
 done <<< "$SERVER_DB_FILES"
@@ -544,6 +541,9 @@ DELTA_SERVER_DB_FILES=$(printf '%s\n' "$SERVER_DB_FILES" | sed 's/^chain_anchor\
     fail "delta server-db does not hold exactly the DB V4 files: $(cd "$DELTA_DIR/server-db" && ls | tr '\n' ' ')"
 while read -r rel; do
     cmp -s "$DELTA_DIR/$rel" "$DELTA_DIR/server-db/$rel" || fail "delta server-db copy differs from the build output: $rel"
+    expected_entry=$(hash_one "$DELTA_DIR/server-db/$rel")
+    grep -qx "\"$rel\" = \"$expected_entry\"" "$DELTA_DIR/server-db/MANIFEST.toml" ||
+        fail "delta server-db manifest does not list $rel"
 done <<< "$DELTA_SERVER_DB_FILES"
 for rel in $ABSENT_FILES; do
     if [[ -e "$DELTA_DIR/$rel" || -e "$DELTA_DIR/server-db/$rel" ]] ||
